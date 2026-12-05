@@ -5,12 +5,15 @@ import {
   RcOptionalKeyType,
   RcType,
   defaultProps,
+  FastCheck,
+  getFastCheck,
   getWarningOrErrorWithPath,
   isObject,
   isRcType,
   normalizedTypeOf,
   parse,
   parseFailure,
+  passesFastCheck,
   rc_array,
   rc_loose_array,
   setPath,
@@ -119,10 +122,38 @@ function unwrapToObjSchema(input: unknown): RcType<any> {
   throw new Error(`invalid schema: ${input}`)
 }
 
+type ShapeEntry = FastCheck & {
+  key: string
+  type: RcType<any>
+  /** key from `rc_get_from_key_as_fallback`, read if `key` is undefined */
+  altKey_: string
+  /** snake case key from `normalizeKeysFrom`, read if `key` is undefined */
+  snakeCaseKey_: string
+}
+
 export type ObjOptions = {
   normalizeKeysFrom?: 'snake_case'
   /** excess keys are not removed if extends is true */
   extends?: boolean
+}
+
+function createShapeEntries(
+  objShape: Record<string, RcType<any>>,
+  normalizeKeysFrom: ObjOptions['normalizeKeysFrom'],
+): ShapeEntry[] {
+  const shapeEntries: ShapeEntry[] = []
+
+  for (const [key, type] of Object.entries(objShape)) {
+    shapeEntries.push({
+      ...getFastCheck(type),
+      key,
+      type,
+      altKey_: type._alternative_key_ ?? '',
+      snakeCaseKey_: normalizeKeysFrom === 'snake_case' ? snakeCase(key) : '',
+    })
+  }
+
+  return shapeEntries
 }
 
 /**
@@ -152,13 +183,8 @@ export function rc_object<T extends RcObject>(
     objShape[key] = unwrapToObjSchema(value)
   }
 
-  const shapeEntries = Object.entries(objShape).map(([key, type]) => {
-    return {
-      key,
-      type,
-      snakeCaseKey: normalizeKeysFrom === 'snake_case' ? snakeCase(key) : '',
-    }
-  })
+  // Built on the first parse, so schemas that are never parsed don't pay for it
+  let shapeEntries: ShapeEntry[] | undefined
 
   return {
     ...defaultProps,
@@ -168,6 +194,11 @@ export function rc_object<T extends RcObject>(
     _is_object_: true,
     _is_extend_obj_: !!extendsObj,
     _parse_(inputObj, ctx) {
+      const entries = (shapeEntries ??= createShapeEntries(
+        objShape,
+        normalizeKeysFrom,
+      ))
+
       if (!isObject(inputObj)) {
         return parse<TypeOfObjectType<T>>(this, inputObj, ctx, () => {
           ctx.objErrKeyIndex_ = -1
@@ -179,7 +210,7 @@ export function rc_object<T extends RcObject>(
           if (!this._detailed_obj_shape_) {
             let detailedObjShapeDescription = `${this._kind_}{ `
             let i = 0
-            for (const { key, type } of shapeEntries) {
+            for (const { key, type } of entries) {
               if (detailedObjShapeDescription.length > 100) {
                 detailedObjShapeDescription += ', ...'
                 break
@@ -214,7 +245,7 @@ export function rc_object<T extends RcObject>(
       const excessKeys =
         isStrict ? new Set<string>(Object.keys(inputObj)) : undefined
 
-      if (excessKeys && excessKeys.size > shapeEntries.length) {
+      if (excessKeys && excessKeys.size > entries.length) {
         ctx.objErrKeyIndex_ = -1
         const errors: ErrorWithPath[] = []
 
@@ -224,13 +255,13 @@ export function rc_object<T extends RcObject>(
             errors: [
               getWarningOrErrorWithPath(
                 ctx,
-                `Expected strict object with ${shapeEntries.length} keys but got ${excessKeys.size}`,
+                `Expected strict object with ${entries.length} keys but got ${excessKeys.size}`,
               ),
             ],
           })
         }
 
-        for (const { key } of shapeEntries) {
+        for (const { key } of entries) {
           if (!excessKeys.has(key)) {
             errors.push(
               getWarningOrErrorWithPath(ctx, `Key '${key}' is missing`),
@@ -252,45 +283,61 @@ export function rc_object<T extends RcObject>(
         return parseFailure(this, inputObj, ctx, { data: undefined, errors })
       }
 
-      const resultObj: Record<any, string> = {} as any
-      const resultErrors: ErrorWithPath[] = []
+      const resultObj: Record<string, unknown> = {}
+      let resultErrors: ErrorWithPath[] | undefined
 
       const parentLen = ctx.pathLen_
 
-      let i = -1
-      for (const shapeEntry of shapeEntries) {
+      for (let i = 0; i < entries.length; i++) {
+        const shapeEntry = entries[i]
+        if (!shapeEntry) continue
+
         const key = shapeEntry.key
-        const type = shapeEntry.type
-
-        const typekey = key as keyof T
-        i += 1
-
-        setPath(ctx, parentLen, key)
 
         let input = inputObj[key]
         let keyToDeleteFromExcessKeys = key
 
-        if (input === undefined && type._alternative_key_) {
-          input = inputObj[type._alternative_key_]
-          keyToDeleteFromExcessKeys = type._alternative_key_
+        if (input === undefined) {
+          if (shapeEntry.altKey_) {
+            input = inputObj[shapeEntry.altKey_]
+            keyToDeleteFromExcessKeys = shapeEntry.altKey_
+          }
+
+          if (input === undefined && shapeEntry.snakeCaseKey_) {
+            input = inputObj[shapeEntry.snakeCaseKey_]
+            keyToDeleteFromExcessKeys = shapeEntry.snakeCaseKey_
+          }
         }
 
-        if (input === undefined && shapeEntry.snakeCaseKey) {
-          input = inputObj[shapeEntry.snakeCaseKey]
-          keyToDeleteFromExcessKeys = shapeEntry.snakeCaseKey
+        if (excessKeys) excessKeys.delete(keyToDeleteFromExcessKeys)
+
+        // inlined `passesFastCheck` for the most common kinds, a call per
+        // field is noticeable before the parser is optimized
+        const fastKind = shapeEntry.fastKind_
+        if (
+          fastKind !== 0 &&
+          (input === undefined ? shapeEntry.undefinedOk_
+          : input === null ? shapeEntry.nullOk_
+          : fastKind === 1 ? typeof input === 'string'
+          : fastKind === 2 ? typeof input === 'number' && !Number.isNaN(input)
+          : fastKind === 3 ? typeof input === 'boolean'
+          : passesFastCheck(shapeEntry, input))
+        ) {
+          resultObj[key] = input
+          continue
         }
 
-        excessKeys?.delete(keyToDeleteFromExcessKeys)
+        setPath(ctx, parentLen, key)
 
-        const parseResult = type._parse_(input, ctx)
+        const parseResult = shapeEntry.type._parse_(input, ctx)
 
         if (parseResult.ok) {
-          resultObj[typekey] = parseResult.data
+          resultObj[key] = parseResult.data
         }
         //
         else {
+          resultErrors ??= []
           for (const subError of parseResult.errors) {
-            setPath(ctx, parentLen, key)
             resultErrors.push(subError)
           }
 
@@ -305,7 +352,7 @@ export function rc_object<T extends RcObject>(
         if (excessKeys.size > 0) {
           for (const key of excessKeys) {
             ctx.pathLen_ = parentLen
-            resultErrors.push(
+            ;(resultErrors ??= []).push(
               getWarningOrErrorWithPath(
                 ctx,
                 `Key '${key}' is not defined in the object shape`,
@@ -315,14 +362,16 @@ export function rc_object<T extends RcObject>(
         }
       }
 
-      if (resultErrors.length > 0) {
+      // Restore the object's own path before failing too, otherwise fallback
+      // and autofix warnings are reported at the last visited key.
+      ctx.pathLen_ = parentLen
+
+      if (resultErrors) {
         return parseFailure(this, inputObj, ctx, {
           errors: resultErrors,
           data: undefined,
         })
       }
-
-      ctx.pathLen_ = parentLen
 
       if (this._is_extend_obj_) {
         return {

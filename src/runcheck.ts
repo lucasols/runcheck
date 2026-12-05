@@ -883,19 +883,10 @@ export function rc_literals(
     throw new Error('rc_literal requires at least one literal')
   }
 
-  return {
+  const type: RcType<LiteralType> = {
     ...defaultProps,
     _parse_(input, ctx) {
-      let isValid = false
-
-      for (const literal of literals) {
-        if (input === literal) {
-          isValid = true
-          break
-        }
-      }
-
-      return parseIf(this, input, ctx, isValid)
+      return parseIf(this, input, ctx, isOneOf(literals, input))
     },
     _show_value_in_error_: true,
     _literal_values_: literals,
@@ -905,6 +896,10 @@ export function rc_literals(
         normalizedTypeOf(literals[0], true)
       : literals.map((literal) => normalizedTypeOf(literal, true)).join(' | '),
   }
+
+  literalParsers.add(type._parse_)
+
+  return type
 }
 
 /**
@@ -1114,6 +1109,8 @@ export function rc_union<T extends RcType<any>[]>(
   let allIsObject = false
   let canUseCompactErrors = true
   const memberPaths = types.map((_, index) => pathLabel(`|union ${index + 1}|`))
+  // Built on the first parse, so unions that are never parsed don't pay for it
+  let memberChecks: FastCheck[] | undefined
 
   for (const type of types) {
     if (kind) {
@@ -1142,6 +1139,21 @@ export function rc_union<T extends RcType<any>[]>(
         (this._orNull_ && input === null)
       ) {
         return { ok: true, data: input, errors: undefined }
+      }
+
+      // Members are tried in order, so a passing fast check is the result only
+      // if every member before it can't succeed
+      memberChecks ??= types.map(getFastCheck)
+
+      for (let i = 0; i < memberChecks.length; i++) {
+        const check = memberChecks[i]
+        if (!check) break
+
+        if (passesFastCheck(check, input)) {
+          return { ok: true, data: input, errors: undefined }
+        }
+
+        if (check.fastKind_ === 0 || check.mayRecover_) break
       }
 
       const baseLen = ctx.pathLen_
@@ -1367,6 +1379,8 @@ export function rc_record<V>(
     looseCheck,
   }: { checkKey?: (key: string) => boolean; looseCheck?: boolean } = {},
 ): RcType<Record<string, V>> {
+  const primitiveParserKind = getPrimitiveParserKind(valueType)
+
   return {
     ...defaultProps,
     _kind_: `record<string, ${valueType._kind_}>`,
@@ -1380,7 +1394,6 @@ export function rc_record<V>(
         let resultErrors: ErrorWithPath[] | undefined
 
         const parentLen = ctx.pathLen_
-        const primitiveParserKind = getPrimitiveParserKind(valueType)
 
         for (const [key, inputValue] of Object.entries(inputObj)) {
           if (checkKey && !checkKey(key)) {
@@ -1493,6 +1506,9 @@ function checkArrayItems(
 
   try {
     const unique = options?.unique
+    const filter = options?.filter
+    const uniqueKey = typeof unique === 'string' ? unique : undefined
+    const uniqueFn = typeof unique === 'function' ? unique : undefined
 
     let looseErrors: [err: ErrorWithPath[], path: string][] | undefined
     const arrayResult: any[] = []
@@ -1506,8 +1522,8 @@ function checkArrayItems(
 
       setPath(ctx, parentLen, index)
 
-      if (options?.filter) {
-        const filterResult = options.filter(_item, ctx)
+      if (filter) {
+        const filterResult = filter(_item, ctx)
 
         if (typeof filterResult === 'boolean') {
           if (!filterResult) {
@@ -1528,23 +1544,18 @@ function checkArrayItems(
 
       let parseResult = type._parse_(_item, ctx)
 
-      setPath(ctx, parentLen, index)
-
       if (parseResult.ok && uniqueValues) {
-        let uniqueValueToCheck = parseResult.data
-
-        const isUniqueKey = typeof unique === 'string'
-
-        if (isUniqueKey) {
-          // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-          uniqueValueToCheck = parseResult.data[unique]
-        } else if (typeof unique === 'function') {
-          uniqueValueToCheck = unique(parseResult.data)
-        }
+        const parsedItem: Record<string, unknown> = parseResult.data
+        const uniqueValueToCheck =
+          uniqueKey !== undefined ? parsedItem[uniqueKey]
+          : uniqueFn ? uniqueFn(parsedItem)
+          : parsedItem
 
         if (uniqueValues.has(uniqueValueToCheck)) {
-          if (isUniqueKey) {
-            setPath(ctx, parentLen + 1, pathLabel(`.${unique}`))
+          setPath(ctx, parentLen, index)
+
+          if (uniqueKey !== undefined) {
+            setPath(ctx, parentLen + 1, pathLabel(`.${uniqueKey}`))
           }
 
           parseResult = {
@@ -1553,9 +1564,9 @@ function checkArrayItems(
             errors: [
               getWarningOrErrorWithPath(
                 ctx,
-                isUniqueKey ?
-                  `Type '${type._obj_shape_?.[unique]?._kind_}' with value "${uniqueValueToCheck}" is not unique`
-                : typeof unique === 'function' ?
+                uniqueKey !== undefined ?
+                  `Type '${type._obj_shape_?.[uniqueKey]?._kind_}' with value "${uniqueValueToCheck}" is not unique`
+                : uniqueFn ?
                   `Type '${type._kind_}' unique fn return with value "${uniqueValueToCheck}" is not unique`
                 : `${type._kind_} value is not unique`,
               ),
@@ -1566,19 +1577,16 @@ function checkArrayItems(
         }
       }
 
-      if (!parseResult.ok) {
-        if (!useLooseMode) {
-          return {
-            errors: parseResult.errors,
-            data: undefined,
-          }
-        } else {
-          setPath(ctx, parentLen, index)
-          ;(looseErrors ??= []).push([parseResult.errors, getPath(ctx)])
-          continue
+      if (parseResult.ok) {
+        arrayResult.push(parseResult.data)
+      } else if (!useLooseMode) {
+        return {
+          errors: parseResult.errors,
+          data: undefined,
         }
       } else {
-        arrayResult.push(parseResult.data)
+        setPath(ctx, parentLen, index)
+        ;(looseErrors ??= []).push([parseResult.errors, getPath(ctx)])
       }
     }
 
@@ -1724,6 +1732,74 @@ function isPrimitiveParseSuccess(kind: number, input: any): boolean {
   }
 }
 
+/** Parsers created by `rc_literals`, see `getFastCheck` */
+const literalParsers = new WeakSet<RcType<any>['_parse_']>()
+
+// Outside of the `getPrimitiveParserKind` range
+const literalParserKind = 100
+
+function isOneOf(values: readonly unknown[], input: unknown): boolean {
+  for (let i = 0; i < values.length; i++) {
+    if (values[i] === input) return true
+  }
+
+  return false
+}
+
+/**
+ * Canonical primitive and literal parsers can only succeed by returning the
+ * input, so object fields and union members of these types are checked inline,
+ * skipping the parser call and its result. Failures still go through the parser
+ * for fallbacks, autofix and errors.
+ * @internal
+ */
+export type FastCheck = {
+  /**
+   * `getPrimitiveParserKind` of the type, `literalParserKind` for literals, 0
+   * if the type has no fast check
+   */
+  fastKind_: number
+  /** values of a literal type */
+  literals_: readonly unknown[]
+  undefinedOk_: boolean
+  nullOk_: boolean
+  /** a failed fast check can still succeed with a fallback or autofix */
+  mayRecover_: boolean
+}
+
+/** @internal */
+export function getFastCheck(type: RcType<any>): FastCheck {
+  const literals =
+    literalParsers.has(type._parse_) ? type._literal_values_ : undefined
+  const kind = literals ? literalParserKind : getPrimitiveParserKind(type)
+  const isAnyOrUnknown = kind === 4
+
+  return {
+    fastKind_: kind,
+    literals_: literals ?? [],
+    undefinedOk_:
+      kind !== 0 &&
+      (isAnyOrUnknown || kind === 6 || type._optional_ || type._orNullish_),
+    nullOk_:
+      kind !== 0 &&
+      (isAnyOrUnknown || kind === 5 || type._orNull_ || type._orNullish_),
+    mayRecover_: type._fallback_ !== undefined || type._useAutFix_,
+  }
+}
+
+/** @internal */
+export function passesFastCheck(check: FastCheck, input: unknown): boolean {
+  const kind = check.fastKind_
+
+  return (
+    kind !== 0 &&
+    (input === undefined ? check.undefinedOk_
+    : input === null ? check.nullOk_
+    : kind === literalParserKind ? isOneOf(check.literals_, input)
+    : isPrimitiveParseSuccess(kind, input))
+  )
+}
+
 type ArrayOptions<T extends RcType<any>> = {
   /** Minimum length of the parsed array, after filtering and loose validation. */
   minLength?: number
@@ -1740,14 +1816,16 @@ export function rc_array<T extends RcType<any>>(
   type: T,
   options?: ArrayOptions<T>,
 ): RcType<RcInferType<T>[]> {
+  // A constant, unlike a per parse call or a lazily set variable, lets V8
+  // remove the kind switch from the optimized item loop
+  const primitiveParserKind = getPrimitiveParserKind(type)
+
   return {
     ...defaultProps,
     _kind_: `${type._kind_}[]`,
     _array_item_type_: type,
     _parse_(input, ctx) {
       if (!options && Array.isArray(input) && input.length > 0) {
-        const primitiveParserKind = getPrimitiveParserKind(type)
-
         if (primitiveParserKind !== 0) {
           const result = checkArrayItemsFast(
             input,
@@ -1983,9 +2061,12 @@ function unwrapOrNull(this: RcParseResult<any>) {
 export function rc_parse<S>(
   input: any,
   type: RcType<S>,
-  { noWarnings = false, unionErrorLimit = 5 }: ParseOptions = {},
+  options?: ParseOptions,
 ): RcParseResult<S> {
-  const ctx = createCtx(noWarnings, unionErrorLimit)
+  const ctx = createCtx(
+    options?.noWarnings ?? false,
+    options?.unionErrorLimit ?? 5,
+  )
 
   const parseResult = type._parse_(input, ctx)
   const warnings = ctx.warnings_
