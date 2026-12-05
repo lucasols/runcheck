@@ -1,13 +1,17 @@
 import { describe, expect, test } from 'vitest'
+import { rc_string_autofix } from '../src/autofixable'
 import { rc_enable_obj_strict, rc_get_obj_shape } from '../src/rc_object'
 import {
   RcParseResult,
+  rc_any,
   rc_array,
   rc_assert_is_valid,
   rc_boolean,
+  rc_date,
   rc_get_from_key_as_fallback,
   rc_literals,
   rc_loose_array,
+  rc_null,
   rc_number,
   rc_obj_builder,
   rc_obj_extends,
@@ -21,7 +25,9 @@ import {
   rc_record,
   rc_string,
   rc_transform,
+  rc_undefined,
   rc_union,
+  rc_unknown,
 } from '../src/runcheck'
 import { errorResult, successResult } from './testUtils'
 
@@ -59,6 +65,216 @@ describe('rc_object', () => {
         "Fallback used, errors -> Type 'number' is not assignable to 'object{ hello: string }'",
       ]),
     )
+  })
+
+  test('fallback warning is reported at the object path', () => {
+    const fallback = { type: 'icon' as const, id: 'default', size: 1 }
+    const schema = rc_object({
+      type: rc_literals('icon'),
+      id: rc_string,
+      size: rc_number,
+    }).withFallback(fallback)
+
+    expect(rc_parse({ id: 'legacy', size: 1 }, schema)).toEqual(
+      successResult(fallback, [
+        "Fallback used, errors -> $.type: Type 'undefined' is not assignable to 'string(icon)'",
+      ]),
+    )
+
+    expect(
+      rc_parse(
+        [{ label: 'a', icon: { id: 'legacy', size: 1 } }],
+        rc_array(rc_object({ label: rc_string, icon: schema })),
+      ),
+    ).toEqual(
+      successResult(
+        [{ label: 'a', icon: fallback }],
+        [
+          "$[0].icon: Fallback used, errors -> $.type: Type 'undefined' is not assignable to 'string(icon)'",
+        ],
+      ),
+    )
+  })
+
+  test('primitive fields', () => {
+    const date = new Date(0)
+    const schema = rc_object({
+      str: rc_string,
+      num: rc_number,
+      bool: rc_boolean,
+      optional: rc_string.optional(),
+      orNull: rc_number.orNull(),
+      orNullish: rc_boolean.orNullish(),
+      any: rc_any,
+      unknown: rc_unknown,
+      null: rc_null,
+      undefined: rc_undefined,
+      date: rc_date,
+      fixed: rc_string_autofix,
+      withFallback: rc_number.withFallback(0),
+    })
+
+    expect(
+      rc_parse(
+        {
+          str: 'a',
+          num: 1,
+          bool: false,
+          orNull: null,
+          orNullish: null,
+          any: null,
+          null: null,
+          date,
+          fixed: 1,
+          withFallback: 'invalid',
+        },
+        schema,
+      ),
+    ).toEqual(
+      successResult(
+        {
+          str: 'a',
+          num: 1,
+          bool: false,
+          optional: undefined,
+          orNull: null,
+          orNullish: null,
+          any: null,
+          unknown: undefined,
+          null: null,
+          undefined,
+          date,
+          fixed: '1',
+          withFallback: 0,
+        },
+        [
+          "$.fixed: Autofixed from error -> Type 'number' is not assignable to 'string'",
+          "$.withFallback: Fallback used, errors -> Type 'string' is not assignable to 'number'",
+        ],
+      ),
+    )
+
+    const base = {
+      str: 'a',
+      num: 1,
+      bool: true,
+      orNull: null,
+      null: null,
+      date,
+      fixed: 'a',
+    }
+
+    expect(rc_parse({ ...base, num: NaN }, schema)).toEqual(
+      errorResult("$.num: Type 'NaN' is not assignable to 'number'"),
+    )
+    expect(rc_parse({ ...base, str: null }, schema)).toEqual(
+      errorResult("$.str: Type 'null' is not assignable to 'string'"),
+    )
+    expect(rc_parse({ ...base, optional: null }, schema)).toEqual(
+      errorResult(
+        "$.optional: Type 'null' is not assignable to 'undefined | string'",
+      ),
+    )
+    expect(rc_parse({ ...base, orNull: undefined }, schema)).toEqual(
+      errorResult(
+        "$.orNull: Type 'undefined' is not assignable to 'null | number'",
+      ),
+    )
+    expect(rc_parse({ ...base, null: undefined }, schema)).toEqual(
+      errorResult("$.null: Type 'undefined' is not assignable to 'null'"),
+    )
+    expect(rc_parse({ ...base, undefined: null }, schema)).toEqual(
+      errorResult("$.undefined: Type 'null' is not assignable to 'undefined'"),
+    )
+    expect(rc_parse({ ...base, date: new Date(NaN) }, schema)).toEqual(
+      errorResult("$.date: Type 'object' is not assignable to 'date'"),
+    )
+  })
+
+  test('literal fields', () => {
+    const status = rc_literals('active', 'archived', 1, true)
+    const schema = rc_object({
+      status,
+      optional: status.optional(),
+      orNull: status.orNull(),
+      withFallback: status.withFallback('active'),
+      withPredicate: status.where((value) => value !== 'archived'),
+    })
+
+    expect(
+      rc_parse(
+        {
+          status: 1,
+          orNull: null,
+          withFallback: 'deleted',
+          withPredicate: true,
+        },
+        schema,
+      ),
+    ).toEqual(
+      successResult(
+        {
+          status: 1,
+          optional: undefined,
+          orNull: null,
+          withFallback: 'active',
+          withPredicate: true,
+        },
+        [
+          "$.withFallback: Fallback used, errors -> Type 'string(deleted)' is not assignable to 'string(active) | string(archived) | number(1) | boolean(true)'",
+        ],
+      ),
+    )
+
+    const base = { status: 'active', orNull: 'archived', withPredicate: 1 }
+
+    expect(rc_parse({ ...base, status: 'deleted' }, schema)).toEqual(
+      errorResult(
+        "$.status: Type 'string(deleted)' is not assignable to 'string(active) | string(archived) | number(1) | boolean(true)'",
+      ),
+    )
+    expect(rc_parse({ ...base, optional: null }, schema)).toEqual(
+      errorResult(
+        "$.optional: Type 'null' is not assignable to 'undefined | string(active) | string(archived) | number(1) | boolean(true)'",
+      ),
+    )
+    expect(rc_parse({ ...base, withPredicate: 'archived' }, schema)).toEqual(
+      errorResult(
+        "$.withPredicate: Predicate failed for type 'string(active) | string(archived) | number(1) | boolean(true)'",
+      ),
+    )
+  })
+
+  test('primitive fields read from alternative and snake case keys', () => {
+    const schema = rc_object(
+      {
+        renamed: rc_get_from_key_as_fallback('oldName', rc_string),
+        camelCase: rc_number.orNull(),
+      },
+      { normalizeKeysFrom: 'snake_case' },
+    )
+
+    expect(rc_parse({ oldName: 'a', camel_case: null }, schema)).toEqual(
+      successResult({ renamed: 'a', camelCase: null }),
+    )
+    expect(rc_parse({ renamed: 'b', camelCase: 1 }, schema)).toEqual(
+      successResult({ renamed: 'b', camelCase: 1 }),
+    )
+    expect(rc_parse({ oldName: 1, camel_case: 1 }, schema)).toEqual(
+      errorResult("$.renamed: Type 'number' is not assignable to 'string'"),
+    )
+    expect(
+      rc_parse(
+        { oldName: 'a', camel_case: 1 },
+        rc_obj_strict(
+          {
+            renamed: rc_get_from_key_as_fallback('oldName', rc_string),
+            camelCase: rc_number,
+          },
+          { normalizeKeysFrom: 'snake_case' },
+        ),
+      ),
+    ).toEqual(successResult({ renamed: 'a', camelCase: 1 }))
   })
 
   test('input property is wrong', () => {

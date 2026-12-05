@@ -1,8 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { baseline, bench, group, run } from 'mitata'
 import * as current from '../dist/runcheck.js'
+import * as currentAutofix from '../dist/autofixable.js'
+import { getStartupSchemas, makeStartupData } from './startup-fixtures.mjs'
 
 let published
+let publishedAutofix
 let publishedVersion
 
 try {
@@ -16,6 +19,9 @@ try {
     ),
   ).version
   published = await import('./published/node_modules/runcheck/dist/runcheck.js')
+  publishedAutofix = await import(
+    './published/node_modules/runcheck/dist/autofixable.js'
+  )
 } catch {
   console.error(
     'Published runcheck build not found. Run `node benchmarks/setup-published.mjs` first.',
@@ -354,6 +360,26 @@ for (const [name, key, inputs] of [
     })
     bench(publishedLabel, () => {
       for (const input of inputs) sink = published.rc_parse(input, pub[key])
+    })
+  })
+}
+
+const startupData = makeStartupData()
+const curStartup = getStartupSchemas(current, currentAutofix)
+const pubStartup = getStartupSchemas(published, publishedAutofix)
+
+// Same shapes as data validated at app startup, see startup-fixtures.mjs
+for (const [name, key] of [
+  ['startup: 1000 tabs (loose array, unique fn)', 'tabs'],
+  ['startup: 2000 users (loose array, autofix)', 'users'],
+  ['startup: 300 table configs (record, unions)', 'tableConfigs'],
+]) {
+  group(name, () => {
+    baseline(currentLabel, () => {
+      sink = current.rc_parse(startupData[key], curStartup[key])
+    })
+    bench(publishedLabel, () => {
+      sink = published.rc_parse(startupData[key], pubStartup[key])
     })
   })
 }

@@ -11,6 +11,7 @@ import {
   rc_undefined,
   rc_union,
 } from '../src/runcheck'
+import { rc_string_autofix } from '../src/autofixable'
 import { errorResult, successResult } from './testUtils'
 
 describe('rc_union', () => {
@@ -30,6 +31,52 @@ describe('rc_union', () => {
     expect(rc_parse(true, shape)).toEqual(
       errorResult("Type 'boolean' is not assignable to 'string | number'"),
     )
+  })
+
+  test('members are tried in order', () => {
+    const literalsAndPrimitives = rc_union(
+      rc_literals('a', 1),
+      rc_number.orNull(),
+      rc_string,
+    )
+
+    expect(rc_parse('a', literalsAndPrimitives)).toEqual(successResult('a'))
+    expect(rc_parse(null, literalsAndPrimitives)).toEqual(successResult(null))
+    expect(rc_parse('b', literalsAndPrimitives)).toEqual(successResult('b'))
+    expect(rc_parse(true, literalsAndPrimitives)).toEqual(
+      errorResult(
+        "Type 'boolean' is not assignable to 'string(a) | number(1) | null | number | string'",
+      ),
+    )
+
+    // an earlier member that recovers wins over a later one that matches
+    const withFallback = rc_union(rc_string.withFallback('fallback'), rc_number)
+
+    expect(rc_parse(1, withFallback)).toEqual(
+      successResult('fallback', [
+        "$|union 1|: Fallback used, errors -> Type 'number' is not assignable to 'string'",
+      ]),
+    )
+    expect(rc_parse(1, withFallback, { noWarnings: true })).toEqual(
+      successResult(1),
+    )
+
+    const withAutofix = rc_union(rc_string_autofix, rc_number)
+
+    expect(rc_parse(1, withAutofix)).toEqual(
+      successResult('1', [
+        "$|union 1|: Autofixed from error -> Type 'number' is not assignable to 'string'",
+      ]),
+    )
+
+    // members without a fast check are parsed in order too
+    const withPredicate = rc_union(
+      rc_number.where((n) => n > 0),
+      rc_number,
+    )
+
+    expect(rc_parse(-1, withPredicate)).toEqual(successResult(-1))
+    expect(rc_parse(1, withPredicate)).toEqual(successResult(1))
   })
 
   test('with fallback', () => {
