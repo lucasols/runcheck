@@ -3,11 +3,13 @@ import {
   RcType,
   rc_array,
   rc_literals,
+  rc_loose_array,
   rc_number,
   rc_object,
   rc_parse,
   rc_record,
   rc_string,
+  rc_try_fix,
   rc_undefined,
   rc_union,
 } from '../src/runcheck'
@@ -77,6 +79,82 @@ describe('rc_union', () => {
 
     expect(rc_parse(-1, withPredicate)).toEqual(successResult(-1))
     expect(rc_parse(1, withPredicate)).toEqual(successResult(1))
+  })
+
+  test('a rejected tag does not replay later recoveries or lose their diagnostics', () => {
+    const other = rc_object({ kind: rc_literals('other') })
+    const input = { kind: 'list', items: [1, 1, 'x'] }
+    const loose = rc_union(
+      other,
+      rc_object({
+        kind: rc_string,
+        items: rc_loose_array(rc_number, { unique: true, minLength: 3 }),
+      }),
+    )
+    expect(rc_parse(input, loose)).toEqual(
+      successResult({ kind: 'list', items: [1] }, [
+        '$|union 2|.items[1]: Rejected, error -> number value is not unique',
+        "$|union 2|.items[2]: Rejected, error -> Type 'string' is not assignable to 'number'",
+        '$|union 2|.items: Array length must be at least 3 (got 1)',
+      ]),
+    )
+
+    const diagnostics: { errors: string[]; warnings: string[] }[] = []
+    const fixed = rc_try_fix(rc_number, (_, failed) => {
+      diagnostics.push(failed)
+      return { fixed: 9 }
+    })
+    expect(
+      rc_parse(input, rc_union(other, rc_object({ items: fixed }))),
+    ).toEqual(
+      successResult({ items: 9 }, [
+        "$|union 2|.items: Fixed error -> Type 'array' is not assignable to 'number'",
+      ]),
+    )
+    expect(diagnostics).toEqual([
+      {
+        errors: [
+          "$|union 2|.items: Type 'array' is not assignable to 'number'",
+        ],
+        warnings: [],
+      },
+    ])
+    expect(
+      rc_parse(
+        input,
+        rc_union(rc_object({ items: rc_number.withFallback(8) }), other),
+      ),
+    ).toEqual(
+      successResult({ items: 8 }, [
+        "$|union 1|.items: Fallback used, errors -> Type 'array' is not assignable to 'number'",
+      ]),
+    )
+  })
+
+  test('nested unions report the value read by each failed member', () => {
+    let reads = 0
+    const input = {
+      get kind() {
+        return ++reads
+      },
+    }
+    const schema = rc_object({
+      item: rc_union(
+        rc_union(
+          rc_object({ kind: rc_literals('a') }),
+          rc_object({ kind: rc_literals('b') }),
+        ),
+        rc_object({ kind: rc_literals('c') }),
+      ),
+    })
+    expect(rc_parse({ item: input }, schema)).toEqual(
+      errorResult(
+        "$.item|union 1||union 1|.kind: Type 'number(1)' is not assignable to 'string(a)'",
+        "$.item|union 1||union 2|.kind: Type 'number(2)' is not assignable to 'string(b)'",
+        "$.item|union 2|.kind: Type 'number(3)' is not assignable to 'string(c)'",
+      ),
+    )
+    expect(reads).toBe(3)
   })
 
   test('with fallback', () => {

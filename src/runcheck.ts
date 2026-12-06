@@ -1,3 +1,4 @@
+import { acceptsNullish, isOneOf, literalParserKind } from './parser_checks'
 export {
   rc_discriminated_union,
   rc_discriminated_union_builder,
@@ -63,6 +64,9 @@ export type RcParseResult<T> = RcOkResult<T> | RcErrorResult<T>
 
 export type RcInferType<T extends RcType<any>> =
   T extends RcType<infer U> ? U : never
+
+/** @internal */
+export type { ParseResultCtx }
 
 type ParseResultCtx = {
   warnings_: string[]
@@ -174,9 +178,22 @@ function getPath(ctx: ParseResultCtx): string {
 // schema and path so nested failures still reach predicates and fixes normally.
 const deferredTypeErrors: ErrorWithPath[] = []
 
+type FieldMismatch = {
+  path_: PathLabel
+  key_: string
+  type_: RcType<unknown>
+  input_: unknown
+}
+
 type InternalParseResult<T> =
   | { ok: true; data: T; errors: undefined }
-  | { ok: false; errors: ErrorWithPath[]; data: undefined }
+  | {
+      ok: false
+      errors: ErrorWithPath[]
+      data: undefined
+      /** @internal */
+      fieldMismatch_?: FieldMismatch
+    }
 
 type WithFallback<T> = (
   fallback: T | ((invalidInput: unknown) => T),
@@ -266,6 +283,7 @@ export type RcBase<T, RequiredKey extends boolean> = {
   readonly _parse_: (
     input: unknown,
     ctx: ParseResultCtx,
+    unionMemberPath?: PathLabel,
   ) => InternalParseResult<T>
   /** @internal */
   readonly _kind_: string
@@ -381,16 +399,7 @@ function parseIf<T>(
   ctx: ParseResultCtx,
   isValid: boolean,
 ): InternalParseResult<T> {
-  if (isValid) return { ok: true, data: input as T, errors: undefined }
-  if (type._optional_ && input === undefined) {
-    return { ok: true, data: input as T, errors: undefined }
-  }
-
-  if (type._orNullish_ && (input === null || input === undefined)) {
-    return { ok: true, data: input as T, errors: undefined }
-  }
-
-  if (type._orNull_ && input === null) {
+  if (isValid || acceptsNullish(type, input)) {
     return { ok: true, data: input as T, errors: undefined }
   }
 
@@ -476,15 +485,7 @@ export function parse<T>(
   ctx: ParseResultCtx,
   checkIfIsValid: () => IsValid<T>,
 ): InternalParseResult<T> {
-  if (type._optional_ && input === undefined) {
-    return { ok: true, data: input as T, errors: undefined }
-  }
-
-  if (type._orNullish_ && (input === null || input === undefined)) {
-    return { ok: true, data: input as T, errors: undefined }
-  }
-
-  if (type._orNull_ && input === null) {
+  if (acceptsNullish(type, input)) {
     return { ok: true, data: input as T, errors: undefined }
   }
 
@@ -1157,7 +1158,7 @@ export function rc_union<T extends RcType<any>[]>(
       }
 
       const baseLen = ctx.pathLen_
-      let memberErrors: (ErrorWithPath[] | number)[] | undefined
+      let memberErrors: (ErrorWithPath[] | number | FieldMismatch)[] | undefined
       let deeperErrors: ErrorWithPath[] | undefined
       const parentShortCircuit = ctx.objErrShortCircuit_
       const parentKeyIndex = ctx.objErrKeyIndex_
@@ -1174,7 +1175,10 @@ export function rc_union<T extends RcType<any>[]>(
         ctx.deferredErrorPathLen_ = baseLen + 1
         ctx.objErrKeyIndex_ = 0
 
-        const result = type._parse_(input, ctx)
+        const result =
+          !reportAll && i + 1 < types.length && type._is_object_ ?
+            type._parse_(input, ctx, memberPaths[i])
+          : type._parse_(input, ctx)
         const errorKeyIndex = ctx.objErrKeyIndex_
 
         ctx.pathLen_ = baseLen
@@ -1198,7 +1202,8 @@ export function rc_union<T extends RcType<any>[]>(
         } else {
           memberErrors ??= []
           memberErrors.push(
-            result.errors === deferredTypeErrors ? i : result.errors,
+            result.fieldMismatch_ ??
+              (result.errors === deferredTypeErrors ? i : result.errors),
           )
         }
       }
@@ -1218,7 +1223,8 @@ export function rc_union<T extends RcType<any>[]>(
           const errors = memberErrors![index]!
           return (
             typeof errors === 'number' ||
-            (errors.length === 1 &&
+            (Array.isArray(errors) &&
+              errors.length === 1 &&
               errors[0] ===
                 `$${basePath}${memberPaths[index]?.label_}: ${getErrorMsg(type, input)}`)
           )
@@ -1239,8 +1245,18 @@ export function rc_union<T extends RcType<any>[]>(
           errors.push(
             `$${basePath}${memberPaths[memberError]?.label_}: ${getErrorMsg(types[memberError]!, input)}` as ErrorWithPath,
           )
-        } else {
+        } else if (Array.isArray(memberError)) {
           errors.push(...memberError)
+        } else {
+          setPath(ctx, baseLen, memberError.path_)
+          setPath(ctx, baseLen + 1, memberError.key_)
+          errors.push(
+            getWarningOrErrorWithPath(
+              ctx,
+              getErrorMsg(memberError.type_, memberError.input_),
+            ),
+          )
+          ctx.pathLen_ = baseLen
         }
       }
 
@@ -1264,6 +1280,39 @@ export function rc_union<T extends RcType<any>[]>(
   }
 }
 
+function defaultParser<T, V extends T>(
+  schema: RcType<T>,
+  defaultValue: V | (() => V),
+  present: { (value: T): value is V; (value: unknown): boolean },
+): RcType<V>['_parse_'] {
+  return function (this: RcType<V>, input, ctx) {
+    if (acceptsNullish(this, input)) {
+      return { ok: true, data: input, errors: undefined }
+    }
+
+    if (present(input)) {
+      const result = schema._parse_(input, ctx)
+      if (!result.ok) return parseFailure(this, input, ctx, result)
+      if (present(result.data)) {
+        return { ok: true, data: result.data, errors: undefined }
+      }
+    }
+    return {
+      ok: true,
+      data: isFn(defaultValue) ? defaultValue() : defaultValue,
+      errors: undefined,
+    }
+  }
+}
+
+function isDefined<T>(value: T): value is NotUndefined<T> {
+  return value !== undefined
+}
+
+function isNonNullish<T>(value: T): value is NotNullish<T> {
+  return value !== undefined && value !== null
+}
+
 type NotUndefined<T> = Exclude<T, undefined>
 
 /** Generate a schema with valid fallback value for undefined inputs */
@@ -1277,33 +1326,8 @@ export function rc_default<T>(
     _optional_: false,
     _orNullish_: false,
     _orNull_: false,
-    _parse_(input, ctx) {
-      return parse(this, input, ctx, () => {
-        if (input === undefined) {
-          return getDefaultResult()
-        }
-
-        const parseResult = schema._parse_(input, ctx)
-
-        if (parseResult.ok) {
-          if (parseResult.data === undefined) {
-            return getDefaultResult()
-          }
-
-          return { data: parseResult.data as NotUndefined<T>, errors: false }
-        } else {
-          return { data: undefined, errors: parseResult.errors }
-        }
-      })
-    },
+    _parse_: defaultParser<T, NotUndefined<T>>(schema, defaultValue, isDefined),
     _kind_: `${schema._kind_}_default`,
-  }
-
-  function getDefaultResult(): IsValid<NotUndefined<T>> {
-    return {
-      data: isFn(defaultValue) ? defaultValue() : defaultValue,
-      errors: false,
-    }
   }
 }
 
@@ -1319,33 +1343,12 @@ export function rc_nullish_default<T>(
     _optional_: false,
     _orNullish_: false,
     _orNull_: false,
-    _parse_(input, ctx) {
-      return parse(this, input, ctx, () => {
-        if (input === null || input === undefined) {
-          return getDefaultResult()
-        }
-
-        const parseResult = schema._parse_(input, ctx)
-
-        if (parseResult.ok) {
-          if (parseResult.data === null || parseResult.data === undefined) {
-            return getDefaultResult()
-          }
-
-          return { data: parseResult.data as NotNullish<T>, errors: false }
-        } else {
-          return { data: undefined, errors: parseResult.errors }
-        }
-      })
-    },
+    _parse_: defaultParser<T, NotNullish<T>>(
+      schema,
+      defaultValue,
+      isNonNullish,
+    ),
     _kind_: `${schema._kind_}_nullish_default`,
-  }
-
-  function getDefaultResult(): IsValid<NotNullish<T>> {
-    return {
-      data: isFn(defaultValue) ? defaultValue() : defaultValue,
-      errors: false,
-    }
   }
 }
 
@@ -1387,68 +1390,69 @@ export function rc_record<V>(
     _is_object_: true,
     _shape_: { kind: 'record', valueType },
     _parse_(inputObj, ctx) {
-      return parse<Record<string, V>>(this, inputObj, ctx, () => {
-        if (!isObject(inputObj)) return false
+      if (!isObject(inputObj)) return parseIf(this, inputObj, ctx, false)
 
-        const resultObj: Record<string, V> = {}
-        let resultErrors: ErrorWithPath[] | undefined
+      const resultObj: Record<string, V> = {}
+      let resultErrors: ErrorWithPath[] | undefined
 
-        const parentLen = ctx.pathLen_
+      const parentLen = ctx.pathLen_
 
-        for (const [key, inputValue] of Object.entries(inputObj)) {
-          if (checkKey && !checkKey(key)) {
-            setPath(ctx, parentLen, key)
-            resultErrors ??= []
-            resultErrors.push(
-              getWarningOrErrorWithPath(ctx, `Key '${key}' is not allowed`),
-            )
-            continue
-          }
-
-          if (
-            primitiveParserKind !== 0 &&
-            isPrimitiveParseSuccess(primitiveParserKind, inputValue)
-          ) {
-            resultObj[key] = inputValue
-            continue
-          }
-
+      for (const [key, inputValue] of Object.entries(inputObj)) {
+        if (checkKey && !checkKey(key)) {
           setPath(ctx, parentLen, key)
-
-          const parseResult = valueType._parse_(inputValue, ctx)
-
-          if (parseResult.ok) {
-            resultObj[key] = parseResult.data
-          }
-          //
-          else {
-            const errors = parseResult.errors
-            resultErrors ??= []
-
-            for (const subError of errors) {
-              resultErrors.push(subError)
-            }
-
-            if (ctx.objErrShortCircuit_) {
-              break
-            }
-          }
+          resultErrors ??= []
+          resultErrors.push(
+            getWarningOrErrorWithPath(ctx, `Key '${key}' is not allowed`),
+          )
+          continue
         }
 
-        // Restore the record's own path before failing too, otherwise fallback
-        // and autofix warnings are reported at the last visited key.
-        ctx.pathLen_ = parentLen
-
-        if (resultErrors) {
-          if (looseCheck) {
-            addWarnings(ctx, resultErrors)
-          } else {
-            return { errors: resultErrors, data: undefined }
-          }
+        if (
+          primitiveParserKind !== 0 &&
+          isPrimitiveParseSuccess(primitiveParserKind, inputValue)
+        ) {
+          resultObj[key] = inputValue
+          continue
         }
 
-        return { errors: false, data: resultObj }
-      })
+        setPath(ctx, parentLen, key)
+
+        const parseResult = valueType._parse_(inputValue, ctx)
+
+        if (parseResult.ok) {
+          resultObj[key] = parseResult.data
+        }
+        //
+        else {
+          const errors = parseResult.errors
+          resultErrors ??= []
+
+          for (const subError of errors) {
+            resultErrors.push(subError)
+          }
+
+          if (ctx.objErrShortCircuit_) {
+            break
+          }
+        }
+      }
+
+      // Restore the record's own path before failing too, otherwise fallback
+      // and autofix warnings are reported at the last visited key.
+      ctx.pathLen_ = parentLen
+
+      if (resultErrors) {
+        if (looseCheck) {
+          addWarnings(ctx, resultErrors)
+        } else {
+          return parseFailure(this, inputObj, ctx, {
+            errors: resultErrors,
+            data: undefined,
+          })
+        }
+      }
+
+      return { ok: true, errors: undefined, data: resultObj }
     },
   }
 }
@@ -1488,6 +1492,27 @@ function parseArray(
   return result.errors ?
       parseFailure(type, input, ctx, result)
     : { ok: true, data: result.data, errors: undefined }
+}
+
+function addRejectedWarnings(
+  ctx: ParseResultCtx,
+  looseErrors: [ErrorWithPath[], string][],
+) {
+  for (const [errors, path] of looseErrors) {
+    for (const err of errors) {
+      let itemError = err.slice(path.length + 1)
+
+      if (itemError.startsWith(': ')) {
+        itemError = itemError.slice(2)
+      }
+
+      if (itemError.startsWith('.') || itemError.startsWith('[')) {
+        itemError = `#${itemError}`
+      }
+
+      ctx.warnings_.push(`$${path}: Rejected, error -> ${itemError}`)
+    }
+  }
 }
 
 function checkArrayItems(
@@ -1590,28 +1615,7 @@ function checkArrayItems(
       }
     }
 
-    if (looseErrors) {
-      const adjustedLooseErrors: ErrorWithPath[] = []
-
-      for (const [errors, path] of looseErrors) {
-        for (const err of errors) {
-          let itemError = err.slice(path.length + 1)
-
-          if (itemError.startsWith(': ')) {
-            itemError = itemError.slice(2)
-          }
-
-          if (itemError.startsWith('.') || itemError.startsWith('[')) {
-            itemError = `#${itemError}`
-          }
-
-          const newError = `$${path}: Rejected, error -> ${itemError}`
-
-          adjustedLooseErrors.push(newError as ErrorWithPath)
-        }
-      }
-      addWarnings(ctx, adjustedLooseErrors)
-    }
+    if (looseErrors) addRejectedWarnings(ctx, looseErrors)
 
     ctx.pathLen_ = parentLen
 
@@ -1661,7 +1665,11 @@ function checkArrayItemsFast(
   for (let index = 0; index < input.length; index++) {
     const item = input[index]
 
-    if (isPrimitiveParseSuccess(primitiveParserKind, item)) {
+    if (
+      primitiveParserKind === 1 ?
+        typeof item === 'string'
+      : isPrimitiveParseSuccess(primitiveParserKind, item)
+    ) {
       arrayResult[index] = item
       continue
     }
@@ -1734,17 +1742,6 @@ function isPrimitiveParseSuccess(kind: number, input: any): boolean {
 
 /** Parsers created by `rc_literals`, see `getFastCheck` */
 const literalParsers = new WeakSet<RcType<any>['_parse_']>()
-
-// Outside of the `getPrimitiveParserKind` range
-const literalParserKind = 100
-
-function isOneOf(values: readonly unknown[], input: unknown): boolean {
-  for (let i = 0; i < values.length; i++) {
-    if (values[i] === input) return true
-  }
-
-  return false
-}
 
 /**
  * Canonical primitive and literal parsers can only succeed by returning the
@@ -2570,78 +2567,80 @@ export function rc_try_fix<T>(
     // rc_intersection and rc_union rely on to merge and handle object members
     ...type,
     _parse_(input, ctx) {
-      return parse(this, input, ctx, (): IsValid<T> => {
-        // failed parses can leave child path/short-circuit state in ctx, so
-        // it needs to be restored before reusing the ctx in a new parse
-        const parentLen = ctx.pathLen_
-        const parentObjErrShortCircuit = ctx.objErrShortCircuit_
-        const parentObjErrKeyIndex = ctx.objErrKeyIndex_
-        const warningsStart = ctx.warnings_.length
+      if (acceptsNullish(this, input)) {
+        return { ok: true, data: input, errors: undefined }
+      }
 
-        const result = type._parse_(input, ctx)
+      // failed parses can leave child path/short-circuit state in ctx, so
+      // it needs to be restored before reusing the ctx in a new parse
+      const parentLen = ctx.pathLen_
+      const parentObjErrShortCircuit = ctx.objErrShortCircuit_
+      const parentObjErrKeyIndex = ctx.objErrKeyIndex_
+      const warningsStart = ctx.warnings_.length
 
-        if (result.ok) {
-          return { errors: false, data: result.data }
+      const result = type._parse_(input, ctx)
+
+      if (result.ok) {
+        return result
+      }
+
+      if (ctx.noWarnings_) {
+        return parseFailure(this, input, ctx, result)
+      }
+
+      const attemptWarnings = ctx.warnings_.splice(warningsStart)
+
+      ctx.pathLen_ = parentLen
+      ctx.objErrShortCircuit_ = parentObjErrShortCircuit
+      ctx.objErrKeyIndex_ = parentObjErrKeyIndex
+
+      const fixResult = tryFix(input, {
+        errors: result.errors,
+        warnings: attemptWarnings,
+      })
+
+      if (fixResult) {
+        const fixedParseResult = type._parse_(fixResult.fixed, ctx)
+
+        if (fixedParseResult.ok) {
+          const fixedWarnings = ctx.warnings_.splice(warningsStart)
+
+          const dedupedWarnings = new Set<string>()
+
+          for (const error of result.errors) {
+            const pathEnd = error.startsWith('$') ? error.indexOf(': ') : -1
+
+            dedupedWarnings.add(
+              pathEnd === -1 ?
+                `Fixed error -> ${error}`
+              : `${error.slice(0, pathEnd)}: Fixed error -> ${error.slice(
+                  pathEnd + 2,
+                )}`,
+            )
+          }
+
+          for (const warning of fixedWarnings) {
+            dedupedWarnings.add(warning)
+          }
+
+          for (const warning of dedupedWarnings) {
+            ctx.warnings_.push(warning)
+          }
+
+          return fixedParseResult
         }
 
-        if (ctx.noWarnings_) {
-          return { errors: result.errors, data: undefined }
-        }
-
-        const attemptWarnings = ctx.warnings_.splice(warningsStart)
-
+        ctx.warnings_.length = warningsStart
         ctx.pathLen_ = parentLen
         ctx.objErrShortCircuit_ = parentObjErrShortCircuit
         ctx.objErrKeyIndex_ = parentObjErrKeyIndex
+      }
 
-        const fixResult = tryFix(input, {
-          errors: result.errors,
-          warnings: attemptWarnings,
-        })
+      for (const warning of attemptWarnings) {
+        ctx.warnings_.push(warning)
+      }
 
-        if (fixResult) {
-          const fixedParseResult = type._parse_(fixResult.fixed, ctx)
-
-          if (fixedParseResult.ok) {
-            const fixedWarnings = ctx.warnings_.splice(warningsStart)
-
-            const dedupedWarnings = new Set<string>()
-
-            for (const error of result.errors) {
-              const pathEnd = error.startsWith('$') ? error.indexOf(': ') : -1
-
-              dedupedWarnings.add(
-                pathEnd === -1 ?
-                  `Fixed error -> ${error}`
-                : `${error.slice(0, pathEnd)}: Fixed error -> ${error.slice(
-                    pathEnd + 2,
-                  )}`,
-              )
-            }
-
-            for (const warning of fixedWarnings) {
-              dedupedWarnings.add(warning)
-            }
-
-            for (const warning of dedupedWarnings) {
-              ctx.warnings_.push(warning)
-            }
-
-            return { errors: false, data: fixedParseResult.data }
-          }
-
-          ctx.warnings_.length = warningsStart
-          ctx.pathLen_ = parentLen
-          ctx.objErrShortCircuit_ = parentObjErrShortCircuit
-          ctx.objErrKeyIndex_ = parentObjErrKeyIndex
-        }
-
-        for (const warning of attemptWarnings) {
-          ctx.warnings_.push(warning)
-        }
-
-        return { errors: result.errors, data: undefined }
-      })
+      return parseFailure(this, input, ctx, result)
     },
   }
 }
