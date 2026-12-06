@@ -1,8 +1,5 @@
-import { acceptsNullish, isOneOf, literalParserKind } from './parser_checks'
 import {
   ErrorWithPath,
-  ParseResultCtx,
-  PathLabel,
   RcBase,
   RcInferType,
   RcOptionalKeyType,
@@ -14,6 +11,7 @@ import {
   isObject,
   isRcType,
   normalizedTypeOf,
+  parse,
   parseFailure,
   passesFastCheck,
   rc_array,
@@ -125,8 +123,8 @@ function unwrapToObjSchema(input: unknown): RcType<any> {
 }
 
 type ShapeEntry = FastCheck & {
-  key_: string
-  type_: RcType<unknown>
+  key: string
+  type: RcType<any>
   /** key from `rc_get_from_key_as_fallback`, read if `key` is undefined */
   altKey_: string
   /** snake case key from `normalizeKeysFrom`, read if `key` is undefined */
@@ -146,94 +144,16 @@ function createShapeEntries(
   const shapeEntries: ShapeEntry[] = []
 
   for (const [key, type] of Object.entries(objShape)) {
-    const check = getFastCheck(type)
     shapeEntries.push({
-      fastKind_: check.fastKind_,
-      literals_: check.literals_,
-      undefinedOk_: check.undefinedOk_,
-      nullOk_: check.nullOk_,
-      mayRecover_: check.mayRecover_,
-      key_: key,
-      type_: type,
+      ...getFastCheck(type),
+      key,
+      type,
       altKey_: type._alternative_key_ ?? '',
       snakeCaseKey_: normalizeKeysFrom === 'snake_case' ? snakeCase(key) : '',
     })
   }
 
   return shapeEntries
-}
-
-// Use the normal field parser once, including its literal lookup. The union
-// already knows how to defer a canonical failure at a specified type and depth.
-function parseUnionField(
-  entry: ShapeEntry,
-  input: unknown,
-  ctx: ParseResultCtx,
-  path: PathLabel,
-) {
-  const parentType = ctx.deferredErrorType_
-  const parentDepth = ctx.deferredErrorPathLen_
-  ctx.deferredErrorType_ = entry.type_
-  ctx.deferredErrorPathLen_ = ctx.pathLen_
-  const result = entry.type_._parse_(input, ctx)
-  ctx.deferredErrorType_ = parentType
-  ctx.deferredErrorPathLen_ = parentDepth
-  if (!result.ok) {
-    result.fieldMismatch_ = {
-      path_: path,
-      key_: entry.key_,
-      type_: entry.type_,
-      input_: input,
-    }
-  }
-  return result
-}
-
-function parseNonObject<T>(
-  type: RcType<T>,
-  inputObj: unknown,
-  ctx: ParseResultCtx,
-  entries: ShapeEntry[],
-) {
-  if (acceptsNullish(type, inputObj)) {
-    return { ok: true as const, data: inputObj, errors: undefined }
-  }
-  ctx.objErrKeyIndex_ = -1
-
-  if (ctx.objErrShortCircuit_ && !type._detailed_obj_shape_) {
-    return parseFailure(type, inputObj, ctx, false)
-  }
-
-  if (!type._detailed_obj_shape_) {
-    let detailedObjShapeDescription = `${type._kind_}{ `
-    let i = 0
-    for (const entry of entries) {
-      if (detailedObjShapeDescription.length > 100) {
-        detailedObjShapeDescription += ', ...'
-        break
-      }
-
-      if (i !== 0) {
-        detailedObjShapeDescription += ', '
-      }
-
-      detailedObjShapeDescription += `${entry.key_}: ${entry.type_._kind_}`
-      i++
-    }
-
-    detailedObjShapeDescription += ' }'
-    type._detailed_obj_shape_ = detailedObjShapeDescription
-  }
-
-  return parseFailure(type, inputObj, ctx, {
-    data: undefined,
-    errors: [
-      getWarningOrErrorWithPath(
-        ctx,
-        `Type '${normalizedTypeOf(inputObj, false)}' is not assignable to '${type._detailed_obj_shape_}'`,
-      ),
-    ],
-  })
 }
 
 /**
@@ -273,14 +193,51 @@ export function rc_object<T extends RcObject>(
     _detailed_obj_shape_: '',
     _is_object_: true,
     _is_extend_obj_: !!extendsObj,
-    _parse_(inputObj, ctx, unionMemberPath) {
+    _parse_(inputObj, ctx) {
       const entries = (shapeEntries ??= createShapeEntries(
         objShape,
         normalizeKeysFrom,
       ))
 
       if (!isObject(inputObj)) {
-        return parseNonObject(this, inputObj, ctx, entries)
+        return parse<TypeOfObjectType<T>>(this, inputObj, ctx, () => {
+          ctx.objErrKeyIndex_ = -1
+
+          if (ctx.objErrShortCircuit_ && !this._detailed_obj_shape_) {
+            return false
+          }
+
+          if (!this._detailed_obj_shape_) {
+            let detailedObjShapeDescription = `${this._kind_}{ `
+            let i = 0
+            for (const { key, type } of entries) {
+              if (detailedObjShapeDescription.length > 100) {
+                detailedObjShapeDescription += ', ...'
+                break
+              }
+
+              if (i !== 0) {
+                detailedObjShapeDescription += ', '
+              }
+
+              detailedObjShapeDescription += `${key}: ${type._kind_}`
+              i++
+            }
+
+            detailedObjShapeDescription += ' }'
+            this._detailed_obj_shape_ = detailedObjShapeDescription
+          }
+
+          return {
+            data: undefined,
+            errors: [
+              getWarningOrErrorWithPath(
+                ctx,
+                `Type '${normalizedTypeOf(inputObj, false)}' is not assignable to '${this._detailed_obj_shape_}'`,
+              ),
+            ],
+          }
+        })
       }
 
       const isStrict = this._is_strict_obj_ || ctx.strictObj_
@@ -304,7 +261,7 @@ export function rc_object<T extends RcObject>(
           })
         }
 
-        for (const { key_: key } of entries) {
+        for (const { key } of entries) {
           if (!excessKeys.has(key)) {
             errors.push(
               getWarningOrErrorWithPath(ctx, `Key '${key}' is missing`),
@@ -334,7 +291,8 @@ export function rc_object<T extends RcObject>(
       for (let i = 0; i < entries.length; i++) {
         const shapeEntry = entries[i]
         if (!shapeEntry) continue
-        const key = shapeEntry.key_
+
+        const key = shapeEntry.key
 
         let input = inputObj[key]
         let keyToDeleteFromExcessKeys = key
@@ -363,8 +321,6 @@ export function rc_object<T extends RcObject>(
           : fastKind === 1 ? typeof input === 'string'
           : fastKind === 2 ? typeof input === 'number' && !Number.isNaN(input)
           : fastKind === 3 ? typeof input === 'boolean'
-          : fastKind === literalParserKind ?
-            isOneOf(shapeEntry.literals_, input)
           : passesFastCheck(shapeEntry, input))
         ) {
           resultObj[key] = input
@@ -372,30 +328,14 @@ export function rc_object<T extends RcObject>(
         }
 
         setPath(ctx, parentLen, key)
-        const parseResult =
-          (
-            unionMemberPath &&
-            i === 0 &&
-            fastKind !== 0 &&
-            !shapeEntry.mayRecover_ &&
-            !isStrict &&
-            this._fallback_ === undefined &&
-            !this._useAutFix_ &&
-            typeof input !== 'object'
-          ) ?
-            parseUnionField(shapeEntry, input, ctx, unionMemberPath)
-          : shapeEntry.type_._parse_(input, ctx)
+
+        const parseResult = shapeEntry.type._parse_(input, ctx)
 
         if (parseResult.ok) {
           resultObj[key] = parseResult.data
         }
         //
         else {
-          if (parseResult.fieldMismatch_) {
-            ctx.pathLen_ = parentLen
-            ctx.objErrKeyIndex_ = 0
-            return parseResult
-          }
           resultErrors ??= []
           for (const subError of parseResult.errors) {
             resultErrors.push(subError)

@@ -1,5 +1,4 @@
-import { acceptsNullish } from './parser_checks'
-import { RcType, defaultProps, isObject, parseFailure } from './runcheck'
+import { RcType, defaultProps, isObject, parse } from './runcheck'
 
 /**
  * Creates an intersection type validator that requires input to satisfy all provided types.
@@ -13,7 +12,7 @@ import { RcType, defaultProps, isObject, parseFailure } from './runcheck'
  * const userMeta = rc_object({ createdAt: rc_date })
  * const fullUser = rc_intersection(userBase, userMeta)
  * // Result: { name: string, createdAt: Date }
- *
+ * 
  * const result = fullUser.parse({ name: 'John', createdAt: new Date() }) // valid
  * const result2 = fullUser.parse({ name: 'John' }) // invalid - missing createdAt
  * ```
@@ -52,37 +51,42 @@ export function rc_intersection(...types: RcType<any>[]): RcType<any> {
     _is_object_: allIsObject,
     _shape_: { kind: 'intersection', types },
     _parse_(input, ctx) {
-      if (acceptsNullish(this, input)) {
-        return { ok: true, data: input, errors: undefined }
-      }
+      return parse(this, input, ctx, () => {
+        let objResultData: Record<string, unknown> | null = null
 
-      let objResultData: Record<string, unknown> | null = null
+        for (const type of types) {
+          const result = type._parse_(input, ctx)
 
-      for (const type of types) {
-        const result = type._parse_(input, ctx)
+          if (!result.ok) {
+            if (type._is_object_) {
+              return result
+            }
 
-        if (!result.ok) {
-          return parseFailure(
-            this,
-            input,
-            ctx,
-            type._is_object_ ? result : false,
-          )
+            return false
+          } else {
+            if (
+              type._is_object_ ||
+              // safety net for object schemas wrapped in types that don't
+              // propagate the object metadata, e.g. transforms: a result that
+              // is an object with a new identity was reconstructed by the
+              // type, so it should be merged. Pass-through results (rc_any,
+              // rc_instanceof, etc.) keep the input identity and are skipped
+              (result.data !== input && isObject(result.data))
+            ) {
+              objResultData = { ...(objResultData || {}), ...result.data }
+            }
+          }
         }
-        if (
-          type._is_object_ ||
-          // safety net for object schemas wrapped in types that don't
-          // propagate the object metadata, e.g. transforms: a result that
-          // is an object with a new identity was reconstructed by the
-          // type, so it should be merged. Pass-through results (rc_any,
-          // rc_instanceof, etc.) keep the input identity and are skipped
-          (result.data !== input && isObject(result.data))
-        ) {
-          objResultData = { ...(objResultData || {}), ...result.data }
-        }
-      }
 
-      return { ok: true, data: objResultData ?? input, errors: undefined }
+        if (objResultData) {
+          return {
+            data: objResultData as any,
+            errors: false,
+          }
+        }
+
+        return true
+      })
     },
   }
 }
