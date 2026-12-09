@@ -1,4 +1,11 @@
-import { RcType, defaultProps, isObject, parse } from './runcheck'
+import {
+  PARSE_FAIL,
+  RcType,
+  createSchema,
+  isNullishAllowed,
+  isObject,
+  parseFailure,
+} from './runcheck'
 
 /**
  * Creates an intersection type validator that requires input to satisfy all provided types.
@@ -33,7 +40,8 @@ export function rc_intersection(...types: RcType<any>[]): RcType<any> {
   let kind = ''
   let allIsObject = true
 
-  for (const type of types) {
+  for (let i = 0; i < types.length; i++) {
+    const type = types[i]!
     if (kind) {
       kind += ' & '
     }
@@ -45,48 +53,48 @@ export function rc_intersection(...types: RcType<any>[]): RcType<any> {
     kind += type._kind_.includes('|') ? `(${type._kind_})` : type._kind_
   }
 
-  return {
-    ...defaultProps,
-    _kind_: kind,
-    _is_object_: allIsObject,
-    _shape_: { kind: 'intersection', types },
-    _parse_(input, ctx) {
-      return parse(this, input, ctx, () => {
-        let objResultData: Record<string, unknown> | null = null
+  const len = types.length
 
-        for (const type of types) {
-          const result = type._parse_(input, ctx)
+  const schema = createSchema(function (this: RcType<any>, input, ctx) {
+    if (isNullishAllowed(this, input)) return input
 
-          if (!result.ok) {
-            if (type._is_object_) {
-              return result
-            }
+    let objResultData: Record<string, unknown> | undefined
 
-            return false
-          } else {
-            if (
-              type._is_object_ ||
-              // safety net for object schemas wrapped in types that don't
-              // propagate the object metadata, e.g. transforms: a result that
-              // is an object with a new identity was reconstructed by the
-              // type, so it should be merged. Pass-through results (rc_any,
-              // rc_instanceof, etc.) keep the input identity and are skipped
-              (result.data !== input && isObject(result.data))
-            ) {
-              objResultData = { ...(objResultData || {}), ...result.data }
-            }
-          }
+    for (let i = 0; i < len; i++) {
+      const type = types[i]!
+      const parsed = type._parse_(input, ctx)
+
+      if (parsed === PARSE_FAIL) {
+        return parseFailure(
+          this,
+          input,
+          ctx,
+          type._is_object_ ? ctx.errors_ : undefined,
+        )
+      }
+
+      if (
+        type._is_object_ ||
+        // safety net for object schemas wrapped in types that don't
+        // propagate the object metadata, e.g. transforms: a result that
+        // is an object with a new identity was reconstructed by the
+        // type, so it should be merged. Pass-through results (rc_any,
+        // rc_instanceof, etc.) keep the input identity and are skipped
+        (parsed !== input && isObject(parsed))
+      ) {
+        if (objResultData === undefined) {
+          objResultData = parsed !== input ? parsed : { ...parsed }
+        } else {
+          Object.assign(objResultData, parsed)
         }
+      }
+    }
 
-        if (objResultData) {
-          return {
-            data: objResultData as any,
-            errors: false,
-          }
-        }
+    return objResultData ?? input
+  }, kind)
 
-        return true
-      })
-    },
-  }
+  schema._is_object_ = allIsObject
+  schema._shape_ = { kind: 'intersection', types }
+
+  return schema as unknown as RcType<any>
 }

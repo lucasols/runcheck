@@ -251,4 +251,20 @@ describe('rc_record', () => {
       ),
     )
   })
+
+  test('pure-fast and any records return shallow copies and ignore prototype keys', () => {
+    const anyInput = Object.freeze({ a: 1, b: 'two' })
+    const anyRes = rc_parse(anyInput, rc_record(rc_any))
+    expect(anyRes).toEqual(successResult({ a: 1, b: 'two' }))
+    if (anyRes.ok) {
+      expect(anyRes.value).not.toBe(anyInput)
+    }
+
+    const protoObj = Object.assign(Object.create({ inherited: 'skip' }), {
+      own: 'keep',
+    })
+    expect(rc_parse(protoObj, rc_record(rc_string))).toEqual(
+      successResult({ own: 'keep' }),
+    )
+  })
 })

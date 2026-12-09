@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest'
 import {
   RcType,
   rc_array,
+  rc_get_literal_values,
   rc_literals,
   rc_number,
   rc_object,
@@ -770,6 +771,42 @@ describe('collapsing union property type mismatches', () => {
         "$.type: Type 'string(guest)' is not assignable to 'string(user) | string(admin)'",
         'not matches any other union member',
       ),
+    )
+  })
+})
+
+describe('union fast mask and leading-member skipping edge cases', () => {
+  test('leading fast member with fallback is not bypassed by later fast member', () => {
+    const schema = rc_union(rc_string.withFallback('default'), rc_number)
+    expect(rc_parse(42, schema)).toEqual(
+      successResult('default', [
+        "$|union 1|: Fallback used, errors -> Type 'number' is not assignable to 'string'",
+      ]),
+    )
+    expect(rc_parse('ok', schema)).toEqual(successResult('ok'))
+  })
+
+  test('leading literal member skipped on object input still reports errors when object fails deeper key', () => {
+    const schema = rc_union(
+      rc_literals(true),
+      rc_object({ a: rc_string, b: rc_number }),
+    )
+    expect(rc_parse(true, schema)).toEqual(successResult(true))
+    expect(rc_parse({ a: 'ok', b: 1 }, schema)).toEqual(
+      successResult({ a: 'ok', b: 1 }),
+    )
+    expect(rc_parse({ a: 'ok', b: 'bad' }, schema)).toEqual(
+      errorResult(
+        "$|union 2|.b: Type 'string' is not assignable to 'number'",
+        "$|union 1|: Type 'object' is not assignable to 'boolean(true)'",
+      ),
+    )
+  })
+
+  test('rc_get_literal_values rejects unions containing literals', () => {
+    const schema = rc_union(rc_literals('a', 'b'), rc_number)
+    expect(() => rc_get_literal_values(schema)).toThrow(
+      'Type is not a literal type',
     )
   })
 })

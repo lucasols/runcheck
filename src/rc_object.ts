@@ -1,22 +1,29 @@
 import {
   ErrorWithPath,
+  FAST_BOOLEAN,
+  FAST_NULL,
+  FAST_NUMBER,
+  FAST_PURE,
+  FAST_STRING,
+  FAST_UNDEFINED,
+  PARSE_FAIL,
   RcBase,
   RcInferType,
   RcOptionalKeyType,
   RcType,
-  defaultProps,
-  FastCheck,
-  getFastCheck,
+  cloneSchema,
+  createSchema,
   getWarningOrErrorWithPath,
+  hasOwn,
+  isNullishAllowed,
   isObject,
   isRcType,
   normalizedTypeOf,
-  parse,
   parseFailure,
-  passesFastCheck,
+  passesFastMask,
+  passesFastMaskSlow,
   rc_array,
   rc_loose_array,
-  setPath,
   snakeCase,
 } from './runcheck'
 
@@ -39,10 +46,9 @@ export function rc_get_from_key_as_fallback<T extends RcType<any>>(
   fallbackKey: string,
   type: T,
 ): RcType<RcInferType<T>> {
-  return {
-    ...type,
-    _alternative_key_: fallbackKey,
-  }
+  const copy = cloneSchema(type)
+  copy._alternative_key_ = fallbackKey
+  return copy as unknown as RcType<RcInferType<T>>
 }
 
 export type RcObject = {
@@ -83,8 +89,10 @@ function unwrapToObjSchema(input: unknown): RcType<any> {
   } else if (isObject(input)) {
     const objSchema: Record<string, RcType<any>> = {}
 
-    for (const [key, value] of Object.entries(input)) {
-      objSchema[key] = unwrapToObjSchema(value)
+    for (const key in input) {
+      if (hasOwn.call(input, key)) {
+        objSchema[key] = unwrapToObjSchema(input[key])
+      }
     }
 
     return rc_object(objSchema)
@@ -122,9 +130,13 @@ function unwrapToObjSchema(input: unknown): RcType<any> {
   throw new Error(`invalid schema: ${input}`)
 }
 
-type ShapeEntry = FastCheck & {
+type ShapeEntry = {
   key: string
   type: RcType<any>
+  index_: number
+  fastMask_: number
+  literals_: readonly unknown[] | undefined
+  literalSet_: Set<unknown> | undefined
   /** key from `rc_get_from_key_as_fallback`, read if `key` is undefined */
   altKey_: string
   /** snake case key from `normalizeKeysFrom`, read if `key` is undefined */
@@ -137,23 +149,658 @@ export type ObjOptions = {
   extends?: boolean
 }
 
-function createShapeEntries(
+type CompiledShape = {
+  entries_: ShapeEntry[]
+  hasKeyFallbacks_: boolean
+  isPureObject_: boolean
+  hasOnlyPureFast_: boolean
+  nonPureCount_: number
+  planKeys_: string[]
+  planMasks_: number[]
+  planEntries_: ShapeEntry[]
+  planMissingKeys_: string[]
+  planIsSchemaOrder_: boolean
+  planAdapted_: boolean
+  excessMisses_: number
+  mixedCalls_: number
+  useForIn_: boolean
+}
+
+type ObjMeta = {
+  c_: CompiledShape | undefined
+  n_: ObjOptions['normalizeKeysFrom']
+}
+
+function compileShape(
   objShape: Record<string, RcType<any>>,
   normalizeKeysFrom: ObjOptions['normalizeKeysFrom'],
-): ShapeEntry[] {
-  const shapeEntries: ShapeEntry[] = []
+): CompiledShape {
+  const entries: ShapeEntry[] = []
+  const planKeys: string[] = []
+  const planMasks: number[] = []
+  const useSnakeCase = normalizeKeysFrom === 'snake_case'
+  let hasKeyFallbacks = useSnakeCase
+  let nonPureCount = 0
+  let hasOnlyPureFast = true
+  let fastFieldCount = 0
+  let idx = 0
 
-  for (const [key, type] of Object.entries(objShape)) {
-    shapeEntries.push({
-      ...getFastCheck(type),
+  for (const key in objShape) {
+    const type = objShape[key]!
+    const altKey = type._alternative_key_ ?? ''
+    if (altKey !== '') hasKeyFallbacks = true
+    const mask = type._fast_mask_
+    if ((mask & FAST_PURE) !== 0) {
+      fastFieldCount++
+      if (type._fallback_ !== undefined || type._useAutFix_) {
+        hasOnlyPureFast = false
+      }
+    } else {
+      nonPureCount++
+      hasOnlyPureFast = false
+    }
+
+    const entry: ShapeEntry = {
       key,
       type,
-      altKey_: type._alternative_key_ ?? '',
-      snakeCaseKey_: normalizeKeysFrom === 'snake_case' ? snakeCase(key) : '',
-    })
+      index_: idx++,
+      fastMask_: mask,
+      literals_: type._literal_values_,
+      literalSet_: type._literal_set_,
+      altKey_: altKey,
+      snakeCaseKey_: useSnakeCase ? snakeCase(key) : '',
+    }
+    entries.push(entry)
+    planKeys.push(key)
+    planMasks.push(mask)
   }
 
-  return shapeEntries
+  const useForIn =
+    !hasKeyFallbacks && entries.length > 0 && fastFieldCount * 2 >= entries.length
+
+  return {
+    entries_: entries,
+    hasKeyFallbacks_: hasKeyFallbacks,
+    isPureObject_: nonPureCount === 0,
+    hasOnlyPureFast_: hasOnlyPureFast,
+    nonPureCount_: nonPureCount,
+    planKeys_: planKeys,
+    planMasks_: planMasks,
+    planEntries_: entries,
+    planMissingKeys_: [],
+    planIsSchemaOrder_: true,
+    planAdapted_: false,
+    excessMisses_: 0,
+    mixedCalls_: 0,
+    useForIn_: useForIn,
+  }
+}
+
+function parseNonObject(
+  schema: RcType<any>,
+  entries: ShapeEntry[],
+  inputObj: unknown,
+  ctx: Parameters<RcType<any>['_parse_']>[1],
+) {
+  ctx.objErrKeyIndex_ = -1
+
+  if (ctx.objErrShortCircuit_ && !schema._detailed_obj_shape_) {
+    return parseFailure(schema, inputObj, ctx, undefined)
+  }
+
+  if (!schema._detailed_obj_shape_) {
+    let detailedObjShapeDescription = `${schema._kind_}{ `
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!
+      if (detailedObjShapeDescription.length > 100) {
+        detailedObjShapeDescription += ', ...'
+        break
+      }
+
+      if (i !== 0) {
+        detailedObjShapeDescription += ', '
+      }
+
+      detailedObjShapeDescription += `${entry.key}: ${entry.type._kind_}`
+    }
+
+    detailedObjShapeDescription += ' }'
+    schema._detailed_obj_shape_ = detailedObjShapeDescription
+  }
+
+  return parseFailure(schema, inputObj, ctx, [
+    getWarningOrErrorWithPath(
+      ctx,
+      `Type '${normalizedTypeOf(inputObj, false)}' is not assignable to '${schema._detailed_obj_shape_}'`,
+    ),
+  ])
+}
+
+function adaptObjectPlan(cs: CompiledShape, inputObj: Record<string, unknown>) {
+  cs.planAdapted_ = true
+  const entries = cs.entries_
+  const newKeys: string[] = []
+  const newMasks: number[] = []
+  const newEntries: ShapeEntry[] = []
+  let newSchemaOrder = true
+  let prevIdx = -1
+
+  for (const k in inputObj) {
+    let found: ShapeEntry | undefined
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i]!.key === k) {
+        found = entries[i]
+        break
+      }
+    }
+    if (!found) {
+      cs.excessMisses_++
+      if (cs.excessMisses_ >= 4) cs.useForIn_ = false
+      else cs.planAdapted_ = false
+      return
+    }
+    if (found.index_ < prevIdx) newSchemaOrder = false
+    prevIdx = found.index_
+    newKeys.push(k)
+    newMasks.push(found.fastMask_)
+    newEntries.push(found)
+  }
+
+  if (!cs.isPureObject_ && !newSchemaOrder) {
+    if (cs.nonPureCount_ > 1) {
+      cs.useForIn_ = false
+      return
+    }
+    // Verify that the single non-pure field and all fields after it are in
+    // strictly increasing schema order so errors/warnings after it stay ordered.
+    let seenNonPure = false
+    let tailIdx = -1
+    for (let i = 0; i < newEntries.length; i++) {
+      const e = newEntries[i]!
+      if (!seenNonPure) {
+        if ((e.fastMask_ & FAST_PURE) === 0) {
+          seenNonPure = true
+          tailIdx = e.index_
+        }
+      } else {
+        if (e.index_ < tailIdx) {
+          cs.useForIn_ = false
+          return
+        }
+        tailIdx = e.index_
+      }
+    }
+  }
+
+  const newMissing: string[] = []
+  if (newKeys.length < entries.length) {
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]!
+      if (!hasOwn.call(inputObj, e.key)) {
+        if (
+          inputObj[e.key] !== undefined ||
+          (e.fastMask_ & FAST_UNDEFINED) === 0
+        ) {
+          return
+        }
+        newMissing.push(e.key)
+      }
+    }
+  }
+
+  cs.planKeys_ = newKeys
+  cs.planMasks_ = newMasks
+  cs.planEntries_ = newEntries
+  cs.planMissingKeys_ = newMissing
+  cs.planIsSchemaOrder_ = newSchemaOrder
+}
+
+function parseObjectClassic(
+  schema: RcType<any>,
+  cs: CompiledShape,
+  inputObj: Record<string, unknown>,
+  ctx: Parameters<RcType<any>['_parse_']>[1],
+  isStrict: boolean,
+  tryAdapt: boolean,
+  startIdx = 0,
+  initResult?: Record<string, unknown>,
+  initErrors?: ErrorWithPath[],
+) {
+  const entries = cs.entries_
+  const entriesLen = entries.length
+  const parentLen = ctx.pathLen_
+
+  const excessKeys =
+    isStrict && startIdx === 0 ?
+      new Set<string>(Object.keys(inputObj))
+    : undefined
+
+  if (excessKeys && excessKeys.size > entriesLen) {
+    ctx.objErrKeyIndex_ = -1
+    const errors: ErrorWithPath[] = []
+
+    if (ctx.objErrShortCircuit_) {
+      return parseFailure(schema, inputObj, ctx, [
+        getWarningOrErrorWithPath(
+          ctx,
+          `Expected strict object with ${entriesLen} keys but got ${excessKeys.size}`,
+        ),
+      ])
+    }
+
+    for (let i = 0; i < entriesLen; i++) {
+      const key = entries[i]!.key
+      if (!excessKeys.has(key)) {
+        errors.push(getWarningOrErrorWithPath(ctx, `Key '${key}' is missing`))
+      } else {
+        excessKeys.delete(key)
+      }
+    }
+
+    for (const key of excessKeys) {
+      errors.push(
+        getWarningOrErrorWithPath(
+          ctx,
+          `Key '${key}' is not defined in the object shape`,
+        ),
+      )
+    }
+
+    return parseFailure(schema, inputObj, ctx, errors)
+  }
+
+  const resultObj: Record<string, unknown> = initResult ?? {}
+  let resultErrors: ErrorWithPath[] | undefined = initErrors
+  const hasKeyFallbacks = cs.hasKeyFallbacks_
+
+  for (let i = startIdx; i < entriesLen; i++) {
+    const shapeEntry = entries[i]!
+    const key = shapeEntry.key
+
+    let input = inputObj[key]
+
+    if (hasKeyFallbacks) {
+      let keyToDeleteFromExcessKeys = key
+      if (input === undefined) {
+        if (shapeEntry.altKey_) {
+          input = inputObj[shapeEntry.altKey_]
+          keyToDeleteFromExcessKeys = shapeEntry.altKey_
+        }
+
+        if (input === undefined && shapeEntry.snakeCaseKey_) {
+          input = inputObj[shapeEntry.snakeCaseKey_]
+          keyToDeleteFromExcessKeys = shapeEntry.snakeCaseKey_
+        }
+      }
+      if (excessKeys) excessKeys.delete(keyToDeleteFromExcessKeys)
+    } else if (excessKeys) {
+      excessKeys.delete(key)
+    }
+
+    const m = shapeEntry.fastMask_
+    if (
+      m !== 0 &&
+      (input === undefined ? (m & FAST_UNDEFINED) !== 0
+      : input === null ? (m & FAST_NULL) !== 0
+      : (m & FAST_STRING) !== 0 && typeof input === 'string' ? true
+      : (
+        (m & FAST_NUMBER) !== 0 &&
+        typeof input === 'number' &&
+        !Number.isNaN(input)
+      ) ?
+        true
+      : (m & FAST_BOOLEAN) !== 0 && typeof input === 'boolean' ? true
+      : (m & 224) !== 0 &&
+        passesFastMaskSlow(
+          m,
+          shapeEntry.literals_,
+          shapeEntry.literalSet_,
+          input,
+        ))
+    ) {
+      resultObj[key] = input
+      continue
+    }
+
+    ctx.pathSegs_[parentLen] = key
+    ctx.pathLen_ = parentLen + 1
+
+    const parsed = shapeEntry.type._parse_(input, ctx)
+
+    if (parsed !== PARSE_FAIL) {
+      resultObj[key] = parsed
+    } else {
+      const subErrors = ctx.errors_!
+      resultErrors ??= []
+      for (let j = 0; j < subErrors.length; j++) {
+        resultErrors.push(subErrors[j]!)
+      }
+
+      if (ctx.objErrShortCircuit_) {
+        ctx.objErrKeyIndex_ = i
+        break
+      }
+    }
+  }
+
+  if (excessKeys && excessKeys.size > 0) {
+    ctx.pathLen_ = parentLen
+    for (const key of excessKeys) {
+      ;(resultErrors ??= []).push(
+        getWarningOrErrorWithPath(
+          ctx,
+          `Key '${key}' is not defined in the object shape`,
+        ),
+      )
+    }
+  }
+
+  // Restore the object's own path before failing too, otherwise fallback
+  // and autofix warnings are reported at the last visited key.
+  ctx.pathLen_ = parentLen
+
+  if (resultErrors) {
+    return parseFailure(schema, inputObj, ctx, resultErrors)
+  }
+
+  if (tryAdapt && !cs.planAdapted_) {
+    adaptObjectPlan(cs, inputObj)
+  }
+
+  if (schema._is_extend_obj_) {
+    return {
+      ...inputObj,
+      ...resultObj,
+    }
+  }
+
+  return resultObj
+}
+
+function finishMixedDiverged(
+  schema: RcType<any>,
+  cs: CompiledShape,
+  inputObj: Record<string, unknown>,
+  ctx: Parameters<RcType<any>['_parse_']>[1],
+  parentLen: number,
+  doneCount: number,
+  res: Record<string, unknown> | undefined,
+  resultErrors: ErrorWithPath[] | undefined,
+) {
+  ctx.pathLen_ = parentLen
+  const entries = cs.entries_
+  const pEntries = cs.planEntries_
+  const src = res ?? inputObj
+
+  if (cs.planIsSchemaOrder_) {
+    const resultObj: Record<string, unknown> = {}
+    const doneEndSchemaIdx =
+      doneCount > 0 ? pEntries[doneCount - 1]!.index_ : -1
+
+    for (let i = 0; i <= doneEndSchemaIdx; i++) {
+      const key = entries[i]!.key
+      resultObj[key] = hasOwn.call(src, key) ? src[key] : undefined
+    }
+
+    return parseObjectClassic(
+      schema,
+      cs,
+      inputObj,
+      ctx,
+      false,
+      false,
+      doneEndSchemaIdx + 1,
+      resultObj,
+      resultErrors,
+    )
+  }
+
+  // Out-of-order 1-non-pure-field plan diverged after the non-pure field ran:
+  // mark already-validated plan entries and validate only remaining entries in schema order.
+  const doneSet = new Set<string>()
+  for (let i = 0; i < doneCount; i++) {
+    doneSet.add(pEntries[i]!.key)
+  }
+
+  const resultObj: Record<string, unknown> = {}
+  let errs = resultErrors
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!
+    const key = entry.key
+    if (doneSet.has(key)) {
+      resultObj[key] = src[key]
+      continue
+    }
+    const input = inputObj[key]
+    const m = entry.fastMask_
+    if (
+      m !== 0 &&
+      passesFastMask(m, entry.literals_, entry.literalSet_, input)
+    ) {
+      resultObj[key] = input
+      continue
+    }
+    ctx.pathSegs_[parentLen] = key
+    ctx.pathLen_ = parentLen + 1
+    const parsed = entry.type._parse_(input, ctx)
+    if (parsed !== PARSE_FAIL) {
+      resultObj[key] = parsed
+    } else {
+      const subErrors = ctx.errors_!
+      errs ??= []
+      for (let j = 0; j < subErrors.length; j++) {
+        errs.push(subErrors[j]!)
+      }
+    }
+  }
+  ctx.pathLen_ = parentLen
+  if (errs) return parseFailure(schema, inputObj, ctx, errs)
+  return schema._is_extend_obj_ ? { ...inputObj, ...resultObj } : resultObj
+}
+
+function parseObjectMixed(
+  schema: RcType<any>,
+  cs: CompiledShape,
+  inputObj: Record<string, unknown>,
+  ctx: Parameters<RcType<any>['_parse_']>[1],
+) {
+  const pKeys = cs.planKeys_
+  const pMasks = cs.planMasks_
+  const pEntries = cs.planEntries_
+  const pLen = pKeys.length
+  const parentLen = ctx.pathLen_
+  let idx = 0
+  let ranSlow = false
+  let res: Record<string, unknown> | undefined
+  let resultErrors: ErrorWithPath[] | undefined
+
+  for (const k in inputObj) {
+    if (idx >= pLen || k !== pKeys[idx]) {
+      if (!ranSlow) {
+        return parseObjectClassic(schema, cs, inputObj, ctx, false, true)
+      }
+      return finishMixedDiverged(
+        schema,
+        cs,
+        inputObj,
+        ctx,
+        parentLen,
+        idx,
+        res,
+        resultErrors,
+      )
+    }
+
+    const v = inputObj[k]
+    const m = pMasks[idx]!
+    if (
+      m !== 0 &&
+      (v === undefined ? (m & FAST_UNDEFINED) !== 0
+      : v === null ? (m & FAST_NULL) !== 0
+      : (m & FAST_STRING) !== 0 && typeof v === 'string' ? true
+      : (m & FAST_NUMBER) !== 0 && typeof v === 'number' && !Number.isNaN(v) ?
+        true
+      : (m & FAST_BOOLEAN) !== 0 && typeof v === 'boolean' ? true
+      : (m & 224) !== 0 &&
+        passesFastMaskSlow(
+          m,
+          pEntries[idx]!.literals_,
+          pEntries[idx]!.literalSet_,
+          v,
+        ))
+    ) {
+      idx++
+      continue
+    }
+
+    const entry = pEntries[idx]!
+    // On an out-of-order plan, if a pure field fails fast-check before the
+    // single non-pure field ran, bail to classic for exact schema-order errors.
+    if (!cs.planIsSchemaOrder_ && (m & FAST_PURE) !== 0 && !ranSlow) {
+      return parseObjectClassic(schema, cs, inputObj, ctx, false, false)
+    }
+
+    idx++
+    ranSlow = true
+    ctx.pathSegs_[parentLen] = k
+    ctx.pathLen_ = parentLen + 1
+    const parsed = entry.type._parse_(v, ctx)
+
+    if (parsed === PARSE_FAIL) {
+      const subErrors = ctx.errors_!
+      if (ctx.objErrShortCircuit_) {
+        ctx.objErrKeyIndex_ = entry.index_
+        ctx.pathLen_ = parentLen
+        return parseFailure(schema, inputObj, ctx, subErrors)
+      }
+      resultErrors ??= []
+      for (let j = 0; j < subErrors.length; j++) {
+        resultErrors.push(subErrors[j]!)
+      }
+    } else if (parsed !== v) {
+      res ??= { ...inputObj }
+      res[k] = parsed
+    }
+  }
+
+  if (idx !== pLen) {
+    if (!ranSlow) {
+      return parseObjectClassic(schema, cs, inputObj, ctx, false, true)
+    }
+    return finishMixedDiverged(
+      schema,
+      cs,
+      inputObj,
+      ctx,
+      parentLen,
+      idx,
+      res,
+      resultErrors,
+    )
+  }
+
+  ctx.pathLen_ = parentLen
+  if (resultErrors) {
+    return parseFailure(schema, inputObj, ctx, resultErrors)
+  }
+
+  const out = res ?? { ...inputObj }
+  const mk = cs.planMissingKeys_
+  for (let j = 0; j < mk.length; j++) {
+    out[mk[j]!] = undefined
+  }
+  return out
+}
+
+function parseObject(
+  this: RcType<any>,
+  inputObj: unknown,
+  ctx: Parameters<RcType<any>['_parse_']>[1],
+) {
+  const meta = this._obj_meta_ as ObjMeta
+  const cs = (meta.c_ ??= compileShape(this._obj_shape_!, meta.n_))
+
+  if (!isObject(inputObj)) {
+    if (isNullishAllowed(this, inputObj)) return inputObj
+    return parseNonObject(this, cs.entries_, inputObj, ctx)
+  }
+
+  const isStrict = this._is_strict_obj_ || ctx.strictObj_
+
+  if (cs.useForIn_) {
+    if (cs.isPureObject_) {
+      if (!isStrict || cs.hasOnlyPureFast_) {
+        const proto = Object.getPrototypeOf(inputObj)
+        if (proto === Object.prototype || proto === null) {
+          const pKeys = cs.planKeys_
+          const pMasks = cs.planMasks_
+          const pEntries = cs.planEntries_
+          const pLen = pKeys.length
+          let idx = 0
+          for (const k in inputObj) {
+            if (idx < pLen && k === pKeys[idx]) {
+              const v = inputObj[k]
+              const m = pMasks[idx]!
+              if (
+                v === undefined ? (m & FAST_UNDEFINED) !== 0
+                : v === null ? (m & FAST_NULL) !== 0
+                : (m & FAST_STRING) !== 0 && typeof v === 'string' ? true
+                : (
+                  (m & FAST_NUMBER) !== 0 &&
+                  typeof v === 'number' &&
+                  !Number.isNaN(v)
+                ) ?
+                  true
+                : (m & FAST_BOOLEAN) !== 0 && typeof v === 'boolean' ? true
+                : (m & 224) !== 0 &&
+                  passesFastMaskSlow(
+                    m,
+                    pEntries[idx]!.literals_,
+                    pEntries[idx]!.literalSet_,
+                    v,
+                  )
+              ) {
+                idx++
+                continue
+              }
+            }
+            idx = -1
+            break
+          }
+
+          if (idx === pLen) {
+            const res = { ...inputObj }
+            const mk = cs.planMissingKeys_
+            for (let j = 0; j < mk.length; j++) {
+              res[mk[j]!] = undefined
+            }
+            return res
+          }
+
+          return parseObjectClassic(this, cs, inputObj, ctx, isStrict, true)
+        }
+      }
+    } else if (!isStrict) {
+      if (cs.mixedCalls_ >= 1024) {
+        if (
+          cs.planIsSchemaOrder_ ||
+          (cs.nonPureCount_ === 1 && !ctx.objErrShortCircuit_)
+        ) {
+          const proto = Object.getPrototypeOf(inputObj)
+          if (proto === Object.prototype || proto === null) {
+            return parseObjectMixed(this, cs, inputObj, ctx)
+          }
+        }
+      } else {
+        cs.mixedCalls_++
+        if (cs.mixedCalls_ === 1024) {
+          return parseObjectClassic(this, cs, inputObj, ctx, false, true)
+        }
+      }
+    }
+  }
+
+  return parseObjectClassic(this, cs, inputObj, ctx, isStrict, false)
 }
 
 /**
@@ -179,214 +826,25 @@ export function rc_object<T extends RcObject>(
 ): RcObjTypeReturn<T> {
   const objShape: Record<string, RcType<any>> = {}
 
-  for (const [key, value] of Object.entries(shape)) {
-    objShape[key] = unwrapToObjSchema(value)
+  for (const key in shape) {
+    if (hasOwn.call(shape, key)) {
+      const value = shape[key]
+      objShape[key] = isRcType(value) ? value : unwrapToObjSchema(value)
+    }
   }
 
-  // Built on the first parse, so schemas that are never parsed don't pay for it
-  let shapeEntries: ShapeEntry[] | undefined
+  const schema = createSchema(
+    parseObject,
+    extendsObj ? 'extends_object' : 'object',
+  )
 
-  return {
-    ...defaultProps,
-    _obj_shape_: objShape,
-    _kind_: extendsObj ? 'extends_object' : 'object',
-    _detailed_obj_shape_: '',
-    _is_object_: true,
-    _is_extend_obj_: !!extendsObj,
-    _parse_(inputObj, ctx) {
-      const entries = (shapeEntries ??= createShapeEntries(
-        objShape,
-        normalizeKeysFrom,
-      ))
+  schema._obj_shape_ = objShape
+  schema._obj_meta_ = { c_: undefined, n_: normalizeKeysFrom } satisfies ObjMeta
+  schema._detailed_obj_shape_ = ''
+  schema._is_object_ = true
+  schema._is_extend_obj_ = !!extendsObj
 
-      if (!isObject(inputObj)) {
-        return parse<TypeOfObjectType<T>>(this, inputObj, ctx, () => {
-          ctx.objErrKeyIndex_ = -1
-
-          if (ctx.objErrShortCircuit_ && !this._detailed_obj_shape_) {
-            return false
-          }
-
-          if (!this._detailed_obj_shape_) {
-            let detailedObjShapeDescription = `${this._kind_}{ `
-            let i = 0
-            for (const { key, type } of entries) {
-              if (detailedObjShapeDescription.length > 100) {
-                detailedObjShapeDescription += ', ...'
-                break
-              }
-
-              if (i !== 0) {
-                detailedObjShapeDescription += ', '
-              }
-
-              detailedObjShapeDescription += `${key}: ${type._kind_}`
-              i++
-            }
-
-            detailedObjShapeDescription += ' }'
-            this._detailed_obj_shape_ = detailedObjShapeDescription
-          }
-
-          return {
-            data: undefined,
-            errors: [
-              getWarningOrErrorWithPath(
-                ctx,
-                `Type '${normalizedTypeOf(inputObj, false)}' is not assignable to '${this._detailed_obj_shape_}'`,
-              ),
-            ],
-          }
-        })
-      }
-
-      const isStrict = this._is_strict_obj_ || ctx.strictObj_
-
-      const excessKeys =
-        isStrict ? new Set<string>(Object.keys(inputObj)) : undefined
-
-      if (excessKeys && excessKeys.size > entries.length) {
-        ctx.objErrKeyIndex_ = -1
-        const errors: ErrorWithPath[] = []
-
-        if (ctx.objErrShortCircuit_) {
-          return parseFailure(this, inputObj, ctx, {
-            data: undefined,
-            errors: [
-              getWarningOrErrorWithPath(
-                ctx,
-                `Expected strict object with ${entries.length} keys but got ${excessKeys.size}`,
-              ),
-            ],
-          })
-        }
-
-        for (const { key } of entries) {
-          if (!excessKeys.has(key)) {
-            errors.push(
-              getWarningOrErrorWithPath(ctx, `Key '${key}' is missing`),
-            )
-          } else {
-            excessKeys.delete(key)
-          }
-        }
-
-        for (const key of excessKeys) {
-          errors.push(
-            getWarningOrErrorWithPath(
-              ctx,
-              `Key '${key}' is not defined in the object shape`,
-            ),
-          )
-        }
-
-        return parseFailure(this, inputObj, ctx, { data: undefined, errors })
-      }
-
-      const resultObj: Record<string, unknown> = {}
-      let resultErrors: ErrorWithPath[] | undefined
-
-      const parentLen = ctx.pathLen_
-
-      for (let i = 0; i < entries.length; i++) {
-        const shapeEntry = entries[i]
-        if (!shapeEntry) continue
-
-        const key = shapeEntry.key
-
-        let input = inputObj[key]
-        let keyToDeleteFromExcessKeys = key
-
-        if (input === undefined) {
-          if (shapeEntry.altKey_) {
-            input = inputObj[shapeEntry.altKey_]
-            keyToDeleteFromExcessKeys = shapeEntry.altKey_
-          }
-
-          if (input === undefined && shapeEntry.snakeCaseKey_) {
-            input = inputObj[shapeEntry.snakeCaseKey_]
-            keyToDeleteFromExcessKeys = shapeEntry.snakeCaseKey_
-          }
-        }
-
-        if (excessKeys) excessKeys.delete(keyToDeleteFromExcessKeys)
-
-        // inlined `passesFastCheck` for the most common kinds, a call per
-        // field is noticeable before the parser is optimized
-        const fastKind = shapeEntry.fastKind_
-        if (
-          fastKind !== 0 &&
-          (input === undefined ? shapeEntry.undefinedOk_
-          : input === null ? shapeEntry.nullOk_
-          : fastKind === 1 ? typeof input === 'string'
-          : fastKind === 2 ? typeof input === 'number' && !Number.isNaN(input)
-          : fastKind === 3 ? typeof input === 'boolean'
-          : passesFastCheck(shapeEntry, input))
-        ) {
-          resultObj[key] = input
-          continue
-        }
-
-        setPath(ctx, parentLen, key)
-
-        const parseResult = shapeEntry.type._parse_(input, ctx)
-
-        if (parseResult.ok) {
-          resultObj[key] = parseResult.data
-        }
-        //
-        else {
-          resultErrors ??= []
-          for (const subError of parseResult.errors) {
-            resultErrors.push(subError)
-          }
-
-          if (ctx.objErrShortCircuit_) {
-            ctx.objErrKeyIndex_ = i
-            break
-          }
-        }
-      }
-
-      if (excessKeys) {
-        if (excessKeys.size > 0) {
-          for (const key of excessKeys) {
-            ctx.pathLen_ = parentLen
-            ;(resultErrors ??= []).push(
-              getWarningOrErrorWithPath(
-                ctx,
-                `Key '${key}' is not defined in the object shape`,
-              ),
-            )
-          }
-        }
-      }
-
-      // Restore the object's own path before failing too, otherwise fallback
-      // and autofix warnings are reported at the last visited key.
-      ctx.pathLen_ = parentLen
-
-      if (resultErrors) {
-        return parseFailure(this, inputObj, ctx, {
-          errors: resultErrors,
-          data: undefined,
-        })
-      }
-
-      if (this._is_extend_obj_) {
-        return {
-          ok: true,
-          data: {
-            ...(inputObj as any),
-            ...(resultObj as any),
-          },
-          errors: undefined,
-        }
-      }
-
-      return { ok: true, data: resultObj as any, errors: undefined }
-    },
-  }
+  return schema as unknown as RcObjTypeReturn<T>
 }
 
 type ExtendsOptions = Omit<ObjOptions, 'extends'>
@@ -424,19 +882,14 @@ export function rc_obj_extends(
       throw new Error('rc_obj_extends: schema must be an object type')
     }
 
-    return {
-      ...shapeOrSchema,
-      _kind_: 'extends_object',
-      _is_extend_obj_: true,
-    }
+    const copy = cloneSchema(shapeOrSchema)
+    copy._kind_ = 'extends_object'
+    copy._is_extend_obj_ = true
+    return copy as unknown as RcType<Record<string, any>>
   }
 
   // Otherwise, treat it as a shape and create a new object
-  return {
-    ...rc_object(shapeOrSchema as any, options),
-    _kind_: 'extends_object',
-    _is_extend_obj_: true,
-  }
+  return rc_object(shapeOrSchema as any, { ...options, extends: true })
 }
 
 /**
@@ -482,11 +935,10 @@ export function rc_obj_strict<T extends RcObject>(
   shape: T,
   options?: ObjOptions,
 ): RcObjTypeReturn<T> {
-  return {
-    ...rc_object(shape, options),
-    _kind_: 'strict_obj',
-    _is_strict_obj_: true,
-  }
+  const copy = cloneSchema(rc_object(shape, options))
+  copy._kind_ = 'strict_obj'
+  copy._is_strict_obj_ = true
+  return copy as unknown as RcObjTypeReturn<T>
 }
 
 /**
@@ -517,23 +969,25 @@ export function rc_enable_obj_strict<T extends RcType<any>>(
       )
     }
 
-    return {
-      ...type,
-      _kind_: 'strict_obj',
-      _is_strict_obj_: true,
-    }
+    const copy = cloneSchema(type)
+    copy._kind_ = 'strict_obj'
+    copy._is_strict_obj_ = true
+    return copy as unknown as T
   }
 
-  return {
-    ...type,
-    _parse_(input, ctx) {
-      const parentStrictObj = ctx.strictObj_
-      ctx.strictObj_ = true
-      const result = type._parse_(input, ctx)
-      ctx.strictObj_ = parentStrictObj
-      return result
-    },
+  const copy = cloneSchema(type)
+  copy._fast_mask_ =
+    (type._optional_ || type._orNullish_ ? FAST_UNDEFINED : 0) |
+    (type._orNull_ || type._orNullish_ ? FAST_NULL : 0)
+  copy._parse_ = function (this: RcType<any>, input, ctx) {
+    if (isNullishAllowed(this, input)) return input
+    const parentStrictObj = ctx.strictObj_
+    ctx.strictObj_ = true
+    const result = type._parse_(input, ctx)
+    ctx.strictObj_ = parentStrictObj
+    return result
   }
+  return copy as unknown as T
 }
 
 type AnyObj = Record<string, unknown>

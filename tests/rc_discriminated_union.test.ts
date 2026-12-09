@@ -117,3 +117,19 @@ test('passing rc_object in shape object is allowed', () => {
     successResult({ type: 'a', value: 'hello' }),
   )
 })
+
+test('rejects Object.prototype keys as discriminators', () => {
+  const schema = rc_discriminated_union('type', {
+    a: { value: rc_string },
+  })
+  expect(rc_parse({ type: 'toString', value: 'x' }, schema)).toEqual(
+    errorResult(
+      "$.type: Type 'string(toString)' is not a valid discriminator",
+    ),
+  )
+  expect(rc_parse({ type: 'constructor', value: 'x' }, schema)).toEqual(
+    errorResult(
+      "$.type: Type 'string(constructor)' is not a valid discriminator",
+    ),
+  )
+})
