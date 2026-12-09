@@ -3,6 +3,7 @@ import { rc_string_autofix } from '../src/autofixable'
 import { rc_enable_obj_strict, rc_get_obj_shape } from '../src/rc_object'
 import {
   RcParseResult,
+  RcType,
   rc_any,
   rc_array,
   rc_assert_is_valid,
@@ -1823,5 +1824,341 @@ describe('object fast paths and edge cases', () => {
         "$.lit: Type 'string(z)' is not assignable to 'string(a) | string(b) | string(c) | string(d) | string(e) | string(f) | string(g)'",
       ),
     )
+  })
+})
+
+describe('fast paths of objects with enough keys', () => {
+  // objects with only primitive fields use the fast path from 4 keys
+  function getPureSchema() {
+    return rc_object({
+      id: rc_number,
+      name: rc_string,
+      active: rc_boolean,
+      color: rc_string.orNull(),
+      label: rc_string.optional(),
+      count: rc_number.optional(),
+      status: rc_literals('on', 'off').withFallback('off'),
+    })
+  }
+
+  // objects with nested schemas use the fast path from 8 keys, after 1024 parses
+  function getMixedSchema(onNestedCheck?: () => void) {
+    return rc_object({
+      id: rc_number,
+      name: rc_string,
+      active: rc_boolean,
+      color: rc_string.orNull(),
+      nested: rc_object({
+        x: rc_string.where((value) => {
+          onNestedCheck?.()
+          return value !== 'invalid'
+        }),
+      }),
+      tags: rc_array(rc_string),
+      label: rc_string.optional(),
+      count: rc_number.optional(),
+      status: rc_literals('on', 'off').withFallback('off'),
+    })
+  }
+
+  const pureInput = {
+    id: 1,
+    name: 'a',
+    active: true,
+    color: null,
+    label: 'l',
+    count: 2,
+    status: 'on',
+  }
+
+  const mixedInput = {
+    id: 1,
+    name: 'a',
+    active: true,
+    color: null,
+    nested: { x: 'ok' },
+    tags: ['t'],
+    label: 'l',
+    count: 2,
+    status: 'on',
+  }
+
+  function omitKeys(obj: Record<string, unknown>, keys: string[]) {
+    const result: Record<string, unknown> = {}
+    for (const key of Object.keys(obj)) {
+      if (!keys.includes(key)) result[key] = obj[key]
+    }
+    return result
+  }
+
+  function getOwnKeys(value: unknown) {
+    return typeof value === 'object' && value !== null ? Object.keys(value) : []
+  }
+
+  function getVariations(base: Record<string, unknown>): unknown[] {
+    const withDeletedKey: Record<string, unknown> = { ...base, tmp: 1 }
+    delete withDeletedKey.tmp
+
+    class Instance {
+      constructor() {
+        Object.assign(this, base)
+      }
+    }
+
+    return [
+      base,
+      Object.freeze({ ...base }),
+      omitKeys(base, ['label']),
+      omitKeys(base, ['count']),
+      omitKeys(base, ['label', 'count']),
+      omitKeys(base, ['label', 'count', 'status']),
+      { ...base, label: undefined },
+      { ...base, extra: 1 },
+      { extra: 1, ...base },
+      { ...base, 0: 'index key' },
+      Object.fromEntries(Object.entries(base).reverse()),
+      { label: 'first', ...omitKeys(base, ['label']) },
+      withDeletedKey,
+      new Instance(),
+      Object.assign(Object.create(null), base),
+      Object.create(base),
+      // invalid inputs
+      omitKeys(base, ['name']),
+      { ...base, id: 'wrong' },
+      { ...base, status: 'wrong' },
+      { ...base, count: 'wrong', id: null },
+      { ...base, name: undefined },
+      { ...base, color: undefined },
+      Object.fromEntries(
+        Object.entries({ ...base, active: 1, id: 'wrong' }).reverse(),
+      ),
+      { ...base, nested: { x: 'ok', extra: 1 } },
+      { ...base, nested: { x: 'invalid' } },
+      { ...base, nested: { x: 'invalid' }, count: 'wrong', id: 'wrong' },
+      { ...base, tags: ['t', 1], extra: 1 },
+      { ...omitKeys(base, ['label']), nested: null, status: 'wrong' },
+      [],
+      null,
+    ]
+  }
+
+  // The first parse of a schema always uses the regular parser, so a new
+  // schema gives the result that the fast paths have to match.
+  function expectSameResultAsNewSchema<T>(
+    schema: RcType<T>,
+    getNewSchema: () => RcType<T>,
+    input: unknown,
+  ) {
+    const inputBefore = structuredClone(input)
+    const inputKeysBefore = getOwnKeys(input)
+    const result = rc_parse(input, schema)
+    const expected = rc_parse(input, getNewSchema())
+
+    expect(result).toStrictEqual(expected)
+    expect(input).toEqual(inputBefore)
+    expect(getOwnKeys(input)).toEqual(inputKeysBefore)
+
+    if (result.ok && expected.ok && typeof result.value === 'object') {
+      expect(result.value).not.toBe(input)
+    }
+  }
+
+  test.each([
+    ['all keys', pureInput],
+    ['optional keys absent', omitKeys(pureInput, ['label', 'count'])],
+    [
+      'keys not in the schema order',
+      Object.fromEntries(Object.entries(pureInput).reverse()),
+    ],
+  ])(
+    'pure objects give the same results as the regular parser, first input with %s',
+    (_, firstInput) => {
+      const schema = getPureSchema()
+
+      expect(rc_parse(firstInput, schema).ok).toBe(true)
+
+      // repeated so the inputs the fast path can't handle disable it midway
+      for (let round = 0; round < 3; round++) {
+        for (const input of getVariations(pureInput)) {
+          expectSameResultAsNewSchema(schema, getPureSchema, input)
+        }
+      }
+    },
+  )
+
+  test.each([
+    ['all keys', mixedInput],
+    ['optional keys absent', omitKeys(mixedInput, ['label', 'count'])],
+    [
+      'pure keys not in the schema order',
+      {
+        ...Object.fromEntries(
+          Object.entries(omitKeys(mixedInput, ['nested', 'tags'])).reverse(),
+        ),
+        nested: mixedInput.nested,
+        tags: mixedInput.tags,
+      },
+    ],
+  ])(
+    'mixed objects give the same results as the regular parser, warmed up with %s',
+    (_, firstInput) => {
+      const schema = getMixedSchema()
+
+      for (let i = 0; i < 1030; i++) {
+        expect(rc_parse(firstInput, schema).ok).toBe(true)
+      }
+
+      for (let round = 0; round < 3; round++) {
+        for (const input of getVariations(mixedInput)) {
+          expectSameResultAsNewSchema(schema, () => getMixedSchema(), input)
+        }
+      }
+    },
+  )
+
+  test('absent optional keys are returned as undefined', () => {
+    const schema = getPureSchema()
+
+    expect(rc_parse(pureInput, schema).ok).toBe(true)
+
+    expect(
+      rc_parse(omitKeys(pureInput, ['label', 'count']), schema).unwrap(),
+    ).toStrictEqual({ ...pureInput, label: undefined, count: undefined })
+
+    const mixedSchema = getMixedSchema()
+
+    for (let i = 0; i < 1030; i++) {
+      expect(rc_parse(mixedInput, mixedSchema).ok).toBe(true)
+    }
+
+    expect(
+      rc_parse(omitKeys(mixedInput, ['label', 'count']), mixedSchema).unwrap(),
+    ).toStrictEqual({ ...mixedInput, label: undefined, count: undefined })
+  })
+
+  test('inputs that keep the key order of the first input', () => {
+    const reverseKeys = (obj: Record<string, unknown>) =>
+      Object.fromEntries(Object.entries(obj).reverse())
+
+    const schema = getPureSchema()
+
+    for (const input of [
+      reverseKeys(pureInput),
+      reverseKeys(pureInput),
+      reverseKeys(omitKeys(pureInput, ['label', 'count'])),
+      reverseKeys({ ...pureInput, name: 1, active: 'wrong' }),
+      reverseKeys(pureInput),
+    ]) {
+      expectSameResultAsNewSchema(schema, getPureSchema, input)
+    }
+
+    // a single nested schema allows the other keys to be in any order
+    const getSingleNestedSchema = () =>
+      rc_object({
+        id: rc_number,
+        name: rc_string,
+        active: rc_boolean,
+        color: rc_string.orNull(),
+        label: rc_string.optional(),
+        count: rc_number.optional(),
+        status: rc_literals('on', 'off').withFallback('off'),
+        nested: rc_object({ x: rc_string }),
+      })
+    const singleNestedInput = {
+      ...reverseKeys(pureInput),
+      nested: { x: 'ok', extra: 1 },
+    }
+    const singleNestedSchema = getSingleNestedSchema()
+
+    for (let i = 0; i < 1030; i++) {
+      expect(rc_parse(singleNestedInput, singleNestedSchema).ok).toBe(true)
+    }
+
+    for (const input of [
+      singleNestedInput,
+      { ...reverseKeys(omitKeys(pureInput, ['count'])), nested: { x: 'ok' } },
+      { ...singleNestedInput, extra: 1 },
+      { ...singleNestedInput, nested: { x: 1 } },
+      { ...reverseKeys({ ...pureInput, id: 'wrong' }), nested: { x: 1 } },
+      {
+        ...reverseKeys({ ...pureInput, status: 'wrong' }),
+        nested: { x: 'ok' },
+      },
+      singleNestedInput,
+    ]) {
+      expectSameResultAsNewSchema(
+        singleNestedSchema,
+        getSingleNestedSchema,
+        input,
+      )
+    }
+  })
+
+  test('nested schemas are checked once per parse', () => {
+    let calls = 0
+    const schema = getMixedSchema(() => {
+      calls++
+    })
+
+    for (let i = 0; i < 1030; i++) {
+      expect(rc_parse(mixedInput, schema).ok).toBe(true)
+    }
+
+    for (const input of getVariations(mixedInput)) {
+      calls = 0
+      rc_parse(input, schema)
+      expect(calls).toBeLessThanOrEqual(1)
+    }
+  })
+
+  test('strict objects accept absent optional keys and reject extra ones', () => {
+    const shape = {
+      id: rc_number,
+      name: rc_string,
+      active: rc_boolean,
+      color: rc_string.orNull(),
+      label: rc_string.optional(),
+    }
+    const input = { id: 1, name: 'a', active: true, color: null, label: 'l' }
+
+    for (const schema of [
+      rc_obj_strict(shape),
+      rc_enable_obj_strict(rc_object(shape)),
+    ]) {
+      expect(rc_parse(input, schema)).toEqual(successResult(input))
+
+      expect(
+        rc_parse(omitKeys(input, ['label']), schema).unwrap(),
+      ).toStrictEqual({ ...input, label: undefined })
+
+      expect(rc_parse({ ...input, extra: 1 }, schema)).toEqual(
+        errorResult("Key 'extra' is not defined in the object shape"),
+      )
+
+      expect(rc_parse(input, schema)).toEqual(successResult(input))
+    }
+  })
+
+  test('objects with 20 or more keys', () => {
+    const keys = Array.from({ length: 24 }, (_, i) => `key${i}`)
+    const schema = rc_object(
+      Object.fromEntries(keys.map((key) => [key, rc_number.optional()])),
+    )
+    const input = Object.fromEntries(keys.map((key, i) => [key, i]))
+
+    for (let i = 0; i < 3; i++) {
+      expect(rc_parse(input, schema)).toEqual(successResult(input))
+
+      // the result of a parse can be parsed again
+      expect(rc_parse(rc_parse(input, schema).unwrap(), schema)).toEqual(
+        successResult(input),
+      )
+
+      expect(rc_parse({ ...input, key23: 'wrong' }, schema)).toEqual(
+        errorResult(
+          "$.key23: Type 'string' is not assignable to 'undefined | number'",
+        ),
+      )
+    }
   })
 })

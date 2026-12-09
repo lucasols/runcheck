@@ -1455,7 +1455,6 @@ export function rc_record<V>(
   const valLiterals = valueType._literal_values_
   const valLiteralSet = valueType._literal_set_
   const isAnyValue = (valFastMask & FAST_ANY) !== 0
-  const isPureFastValue = (valFastMask & FAST_PURE) !== 0
 
   const schema = new RcSchema(function (this: RcType<any>, inputObj, ctx) {
     if (!isObject(inputObj)) {
@@ -1463,135 +1462,53 @@ export function rc_record<V>(
       return parseFailure(this, inputObj, ctx, undefined)
     }
 
-    const proto = Object.getPrototypeOf(inputObj)
-    const isPlain = proto === Object.prototype || proto === null
-
-    if (isPlain && !checkKey && isAnyValue) {
-      return { ...inputObj }
-    }
-
+    // Reading keys and values in bulk and copying them one by one keeps this
+    // loop independent of the records parsed before and of how the input was
+    // built. for..in with keyed loads gets much slower for every record once
+    // it sees a dictionary-mode object, and object spread is several times
+    // slower for index keys and for objects built key by key. Both are common
+    // in records.
+    const keys = Object.keys(inputObj)
+    const values: unknown[] = Object.values(inputObj)
+    const keyCount = keys.length
     const parentLen = ctx.pathLen_
+    const resultObj: Record<string, unknown> = {}
     let resultErrors: ErrorWithPath[] | undefined
 
-    if (isPureFastValue && isPlain) {
-      let resultObj: Record<string, V> | undefined
-      for (const key in inputObj) {
-        if (checkKey && !checkKey(key)) {
-          ctx.pathSegs_[parentLen] = key
-          ctx.pathLen_ = parentLen + 1
-          ;(resultErrors ??= []).push(
-            getWarningOrErrorWithPath(ctx, `Key '${key}' is not allowed`),
-          )
-          if (looseCheck) {
-            resultObj ??= { ...inputObj }
-            delete resultObj[key]
-          }
-          continue
-        }
+    for (let i = 0; i < keyCount; i++) {
+      const key = keys[i]!
 
-        const inputValue = inputObj[key]
-        if (passesFastMask(valFastMask, valLiterals, valLiteralSet, inputValue)) {
-          continue
-        }
-
+      if (checkKey && !checkKey(key)) {
         ctx.pathSegs_[parentLen] = key
         ctx.pathLen_ = parentLen + 1
-        const parsed = valueType._parse_(inputValue, ctx)
-        if (parsed !== PARSE_FAIL) {
-          if (parsed !== inputValue) {
-            resultObj ??= { ...inputObj }
-            resultObj[key] = parsed
-          }
-        } else {
-          const subErrors = ctx.errors_!
-          resultErrors ??= []
-          for (let j = 0; j < subErrors.length; j++) {
-            resultErrors.push(subErrors[j]!)
-          }
-          if (looseCheck) {
-            resultObj ??= { ...inputObj }
-            delete resultObj[key]
-          } else if (ctx.objErrShortCircuit_) {
-            break
-          }
-        }
+        ;(resultErrors ??= []).push(
+          getWarningOrErrorWithPath(ctx, `Key '${key}' is not allowed`),
+        )
+        continue
       }
 
-      ctx.pathLen_ = parentLen
-      if (resultErrors) {
-        if (looseCheck) {
-          addWarnings(ctx, resultErrors)
-        } else {
-          return parseFailure(this, inputObj, ctx, resultErrors)
-        }
+      const inputValue = values[i]
+      if (
+        isAnyValue ||
+        (valFastMask !== 0 &&
+          passesFastMask(valFastMask, valLiterals, valLiteralSet, inputValue))
+      ) {
+        resultObj[key] = inputValue
+        continue
       }
-      return resultObj ?? { ...inputObj }
-    }
 
-    const resultObj: Record<string, V> = {}
-    const keys = isPlain ? undefined : Object.keys(inputObj)
-    const keyCount = keys ? keys.length : 0
-
-    if (keys) {
-      for (let i = 0; i < keyCount; i++) {
-        const key = keys[i]!
-        if (checkKey && !checkKey(key)) {
-          ctx.pathSegs_[parentLen] = key
-          ctx.pathLen_ = parentLen + 1
-          ;(resultErrors ??= []).push(
-            getWarningOrErrorWithPath(ctx, `Key '${key}' is not allowed`),
-          )
-          continue
+      ctx.pathSegs_[parentLen] = key
+      ctx.pathLen_ = parentLen + 1
+      const parsed = valueType._parse_(inputValue, ctx)
+      if (parsed !== PARSE_FAIL) {
+        resultObj[key] = parsed
+      } else {
+        const subErrors = ctx.errors_!
+        resultErrors ??= []
+        for (let j = 0; j < subErrors.length; j++) {
+          resultErrors.push(subErrors[j]!)
         }
-
-        const inputValue = inputObj[key]
-        ctx.pathSegs_[parentLen] = key
-        ctx.pathLen_ = parentLen + 1
-        const parsed = valueType._parse_(inputValue, ctx)
-        if (parsed !== PARSE_FAIL) {
-          resultObj[key] = parsed
-        } else {
-          const subErrors = ctx.errors_!
-          resultErrors ??= []
-          for (let j = 0; j < subErrors.length; j++) {
-            resultErrors.push(subErrors[j]!)
-          }
-          if (!looseCheck && ctx.objErrShortCircuit_) break
-        }
-      }
-    } else {
-      for (const key in inputObj) {
-        if (checkKey && !checkKey(key)) {
-          ctx.pathSegs_[parentLen] = key
-          ctx.pathLen_ = parentLen + 1
-          ;(resultErrors ??= []).push(
-            getWarningOrErrorWithPath(ctx, `Key '${key}' is not allowed`),
-          )
-          continue
-        }
-
-        const inputValue = inputObj[key]
-        if (
-          valFastMask !== 0 &&
-          passesFastMask(valFastMask, valLiterals, valLiteralSet, inputValue)
-        ) {
-          resultObj[key] = inputValue
-          continue
-        }
-
-        ctx.pathSegs_[parentLen] = key
-        ctx.pathLen_ = parentLen + 1
-        const parsed = valueType._parse_(inputValue, ctx)
-        if (parsed !== PARSE_FAIL) {
-          resultObj[key] = parsed
-        } else {
-          const subErrors = ctx.errors_!
-          resultErrors ??= []
-          for (let j = 0; j < subErrors.length; j++) {
-            resultErrors.push(subErrors[j]!)
-          }
-          if (!looseCheck && ctx.objErrShortCircuit_) break
-        }
+        if (!looseCheck && ctx.objErrShortCircuit_) break
       }
     }
 
@@ -1729,6 +1646,7 @@ function createArraySchema<T extends RcType<any>>(
   const itemFastMask = type._fast_mask_
   const itemLiterals = type._literal_values_
   const itemLiteralSet = type._literal_set_
+  const isAnyItem = (itemFastMask & FAST_ANY) !== 0
   const unique = options?.unique
   const hasUnique = unique !== undefined && unique !== false
   const uniqueKey = typeof unique === 'string' ? unique : undefined
@@ -1752,6 +1670,33 @@ function createArraySchema<T extends RcType<any>>(
         for (let i = 0; i < len; i++) {
           const item = input[i]
           if (typeof item === 'string') {
+            arrayResult[i] = item
+            continue
+          }
+          ctx.pathSegs_[parentLen] = i
+          ctx.pathLen_ = parentLen + 1
+          const parsed = type._parse_(item, ctx)
+          if (parsed === PARSE_FAIL) {
+            ctx.pathLen_ = parentLen
+            return parseFailure(this, input, ctx, ctx.errors_)
+          }
+          arrayResult[i] = parsed
+        }
+        ctx.pathLen_ = parentLen
+        return arrayResult
+      }
+    } else if (itemFastMask === (FAST_BOOLEAN | FAST_PURE)) {
+      // typeof must be compared with a literal to stay fast, so the loop is
+      // repeated for each primitive
+      parseFn = function (this: RcType<any[]>, input, ctx) {
+        if (!Array.isArray(input)) return parseIf(this, input, ctx, false)
+        const len = input.length
+        if (len === 0) return input
+        const arrayResult = new Array<any>(len)
+        const parentLen = ctx.pathLen_
+        for (let i = 0; i < len; i++) {
+          const item = input[i]
+          if (typeof item === 'boolean') {
             arrayResult[i] = item
             continue
           }
@@ -1805,7 +1750,10 @@ function createArraySchema<T extends RcType<any>>(
         }
         for (let i = 0; i < len; i++) {
           const item = input[i]
-          if (passesFastMask(itemFastMask, itemLiterals, itemLiteralSet, item)) {
+          if (
+            isAnyItem ||
+            passesFastMask(itemFastMask, itemLiterals, itemLiteralSet, item)
+          ) {
             arrayResult[i] = item
             continue
           }
@@ -2361,10 +2309,15 @@ export function rc_parse<S>(
     (input === undefined ? (m & FAST_UNDEFINED) !== 0
     : input === null ? (m & FAST_NULL) !== 0
     : (m & FAST_STRING) !== 0 && typeof input === 'string' ? true
-    : (m & FAST_NUMBER) !== 0 && typeof input === 'number' && !Number.isNaN(input) ?
+    : (
+      (m & FAST_NUMBER) !== 0 &&
+      typeof input === 'number' &&
+      !Number.isNaN(input)
+    ) ?
       true
     : (m & FAST_BOOLEAN) !== 0 && typeof input === 'boolean' ? true
-    : false)
+    : (m & 224) !== 0 &&
+      passesFastMaskSlow(m, type._literal_values_, type._literal_set_, input))
   ) {
     return {
       error: false,

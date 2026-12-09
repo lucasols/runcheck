@@ -10,6 +10,7 @@
     "tsc": "tsc -p tsconfig.prod.json",
     "benchmark": "pnpm build:no-test && node benchmarks/setup-published.mjs && node benchmarks/bench.mjs",
     "benchmark:coerce": "pnpm build:no-test && node benchmarks/coerce.mjs",
+    "benchmark:many-schemas": "pnpm build:no-test && node benchmarks/setup-published.mjs && node benchmarks/many-schemas.mjs",
     "eslint": "CI=true eslint --color src/ tests/",
     "build": "pnpm test && pnpm lint && pnpm build:no-test",
     "build:no-test": "tsup --minify --dts",

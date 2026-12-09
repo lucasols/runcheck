@@ -155,15 +155,42 @@ type CompiledShape = {
   isPureObject_: boolean
   hasOnlyPureFast_: boolean
   nonPureCount_: number
+  /**
+   * Order in which the for..in paths expect the input keys. It starts as the
+   * schema order and is adapted once to the key order of the first valid input.
+   */
   planKeys_: string[]
   planMasks_: number[]
   planEntries_: ShapeEntry[]
-  planMissingKeys_: string[]
   planIsSchemaOrder_: boolean
   planAdapted_: boolean
-  excessMisses_: number
+  /** Raised by inputs the for..in paths can't handle, see `forInMiss` */
+  forInMisses_: number
   mixedCalls_: number
   useForIn_: boolean
+  /** Too few keys for the for..in paths to pay off on non-strict objects */
+  isSmall_: boolean
+}
+
+// The for..in paths only pay off on plain objects whose keys follow the plan.
+// Each input they can't handle costs a wasted pass before the classic parser
+// runs, so schemas that keep receiving such inputs stop using them.
+const FOR_IN_MISS_COST = 8
+const FOR_IN_MISS_LIMIT = 32
+// With fewer keys the classic parser is as fast or faster. Objects with nested
+// schemas need more keys to make up for the object spread of their slower path.
+const FOR_IN_MIN_KEYS = 4
+const FOR_IN_MIN_KEYS_MIXED = 8
+// Objects that get 20 or more keys assigned one by one, like the ones this
+// parser returns, are in dictionary mode, where for..in and object spread are
+// several times slower than reading the schema keys. It also keeps the absent
+// keys within a bitmask.
+const FOR_IN_MAX_KEYS = 19
+
+function forInMiss(cs: CompiledShape) {
+  if ((cs.forInMisses_ += FOR_IN_MISS_COST) >= FOR_IN_MISS_LIMIT) {
+    cs.useForIn_ = false
+  }
 }
 
 type ObjMeta = {
@@ -184,11 +211,15 @@ function compileShape(
   let hasOnlyPureFast = true
   let fastFieldCount = 0
   let idx = 0
+  let hasUnsafeKey = false
 
   for (const key in objShape) {
     const type = objShape[key]!
     const altKey = type._alternative_key_ ?? ''
     if (altKey !== '') hasKeyFallbacks = true
+    // Inherited keys are not visited by for..in and index keys are visited
+    // first and make it slower for every object schema.
+    if (key in Object.prototype || isIndexLikeKey(key)) hasUnsafeKey = true
     const mask = type._fast_mask_
     if ((mask & FAST_PURE) !== 0) {
       fastFieldCount++
@@ -216,7 +247,11 @@ function compileShape(
   }
 
   const useForIn =
-    !hasKeyFallbacks && entries.length > 0 && fastFieldCount * 2 >= entries.length
+    !hasKeyFallbacks &&
+    !hasUnsafeKey &&
+    entries.length > 0 &&
+    entries.length <= FOR_IN_MAX_KEYS &&
+    fastFieldCount * 2 >= entries.length
 
   return {
     entries_: entries,
@@ -227,13 +262,20 @@ function compileShape(
     planKeys_: planKeys,
     planMasks_: planMasks,
     planEntries_: entries,
-    planMissingKeys_: [],
     planIsSchemaOrder_: true,
     planAdapted_: false,
-    excessMisses_: 0,
+    forInMisses_: 0,
     mixedCalls_: 0,
     useForIn_: useForIn,
+    isSmall_:
+      entries.length <
+      (nonPureCount === 0 ? FOR_IN_MIN_KEYS : FOR_IN_MIN_KEYS_MIXED),
   }
+}
+
+function isIndexLikeKey(key: string): boolean {
+  const firstChar = key.charCodeAt(0)
+  return firstChar >= 48 && firstChar <= 57
 }
 
 function parseNonObject(
@@ -276,37 +318,68 @@ function parseNonObject(
   ])
 }
 
+/**
+ * Runs once per schema, with its first valid input. The for..in paths are
+ * only kept if that input is a plain object with nothing but schema keys:
+ * schemas fed with class instances or with objects that have more keys than
+ * the schema never run them. The plan follows the key order of this input.
+ */
 function adaptObjectPlan(cs: CompiledShape, inputObj: Record<string, unknown>) {
   cs.planAdapted_ = true
   const entries = cs.entries_
-  const newKeys: string[] = []
-  const newMasks: number[] = []
+
+  if (Object.getPrototypeOf(inputObj) !== Object.prototype) {
+    cs.useForIn_ = false
+    return
+  }
+
+  const inputKeys = Object.keys(inputObj)
+
+  if (inputKeys.length > entries.length) {
+    cs.useForIn_ = false
+    return
+  }
+
   const newEntries: ShapeEntry[] = []
   let newSchemaOrder = true
   let prevIdx = -1
 
-  for (const k in inputObj) {
+  for (let i = 0; i < inputKeys.length; i++) {
+    const k = inputKeys[i]
     let found: ShapeEntry | undefined
-    for (let i = 0; i < entries.length; i++) {
-      if (entries[i]!.key === k) {
-        found = entries[i]
+    for (let j = 0; j < entries.length; j++) {
+      if (entries[j]!.key === k) {
+        found = entries[j]
         break
       }
     }
     if (!found) {
-      cs.excessMisses_++
-      if (cs.excessMisses_ >= 4) cs.useForIn_ = false
-      else cs.planAdapted_ = false
+      cs.useForIn_ = false
       return
     }
     if (found.index_ < prevIdx) newSchemaOrder = false
     prevIdx = found.index_
-    newKeys.push(k)
-    newMasks.push(found.fastMask_)
     newEntries.push(found)
   }
 
-  if (!cs.isPureObject_ && !newSchemaOrder) {
+  if (newEntries.length < entries.length) {
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]!
+      if (newEntries.includes(e)) continue
+      // The for..in paths assume absent keys are undefined, which is not the
+      // case for non-enumerable ones.
+      if (inputObj[e.key] !== undefined) {
+        cs.useForIn_ = false
+        return
+      }
+      newEntries.push(e)
+    }
+  }
+
+  // Keys absent from this input are skipped by the for..in paths
+  if (newSchemaOrder) return
+
+  if (!cs.isPureObject_) {
     if (cs.nonPureCount_ > 1) {
       cs.useForIn_ = false
       return
@@ -332,27 +405,17 @@ function adaptObjectPlan(cs: CompiledShape, inputObj: Record<string, unknown>) {
     }
   }
 
-  const newMissing: string[] = []
-  if (newKeys.length < entries.length) {
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i]!
-      if (!hasOwn.call(inputObj, e.key)) {
-        if (
-          inputObj[e.key] !== undefined ||
-          (e.fastMask_ & FAST_UNDEFINED) === 0
-        ) {
-          return
-        }
-        newMissing.push(e.key)
-      }
-    }
+  const newKeys: string[] = []
+  const newMasks: number[] = []
+  for (let i = 0; i < newEntries.length; i++) {
+    newKeys.push(newEntries[i]!.key)
+    newMasks.push(newEntries[i]!.fastMask_)
   }
 
   cs.planKeys_ = newKeys
   cs.planMasks_ = newMasks
   cs.planEntries_ = newEntries
-  cs.planMissingKeys_ = newMissing
-  cs.planIsSchemaOrder_ = newSchemaOrder
+  cs.planIsSchemaOrder_ = false
 }
 
 function parseObjectClassic(
@@ -610,25 +673,28 @@ function parseObjectMixed(
   const pLen = pKeys.length
   const parentLen = ctx.pathLen_
   let idx = 0
+  // bitmask of the plan keys that are absent from the input
+  let missing = 0
   let ranSlow = false
+  let diverged = false
   let res: Record<string, unknown> | undefined
   let resultErrors: ErrorWithPath[] | undefined
 
   for (const k in inputObj) {
     if (idx >= pLen || k !== pKeys[idx]) {
-      if (!ranSlow) {
-        return parseObjectClassic(schema, cs, inputObj, ctx, false, true)
+      // absent optional keys are skipped, anything else is not in the plan
+      while (
+        idx < pLen &&
+        pKeys[idx] !== k &&
+        (pMasks[idx]! & FAST_UNDEFINED) !== 0
+      ) {
+        missing |= 1 << idx
+        idx++
       }
-      return finishMixedDiverged(
-        schema,
-        cs,
-        inputObj,
-        ctx,
-        parentLen,
-        idx,
-        res,
-        resultErrors,
-      )
+      if (idx >= pLen || pKeys[idx] !== k) {
+        diverged = true
+        break
+      }
     }
 
     const v = inputObj[k]
@@ -657,6 +723,7 @@ function parseObjectMixed(
     // On an out-of-order plan, if a pure field fails fast-check before the
     // single non-pure field ran, bail to classic for exact schema-order errors.
     if (!cs.planIsSchemaOrder_ && (m & FAST_PURE) !== 0 && !ranSlow) {
+      forInMiss(cs)
       return parseObjectClassic(schema, cs, inputObj, ctx, false, false)
     }
 
@@ -671,6 +738,7 @@ function parseObjectMixed(
       if (ctx.objErrShortCircuit_) {
         ctx.objErrKeyIndex_ = entry.index_
         ctx.pathLen_ = parentLen
+        forInMiss(cs)
         return parseFailure(schema, inputObj, ctx, subErrors)
       }
       resultErrors ??= []
@@ -683,9 +751,22 @@ function parseObjectMixed(
     }
   }
 
-  if (idx !== pLen) {
+  if (!diverged) {
+    // the remaining plan keys are absent from the input
+    while (idx < pLen) {
+      if ((pMasks[idx]! & FAST_UNDEFINED) === 0) {
+        diverged = true
+        break
+      }
+      missing |= 1 << idx
+      idx++
+    }
+  }
+
+  if (diverged) {
+    forInMiss(cs)
     if (!ranSlow) {
-      return parseObjectClassic(schema, cs, inputObj, ctx, false, true)
+      return parseObjectClassic(schema, cs, inputObj, ctx, false, false)
     }
     return finishMixedDiverged(
       schema,
@@ -701,13 +782,15 @@ function parseObjectMixed(
 
   ctx.pathLen_ = parentLen
   if (resultErrors) {
+    forInMiss(cs)
     return parseFailure(schema, inputObj, ctx, resultErrors)
   }
 
+  if (cs.forInMisses_ > 0) cs.forInMisses_--
+
   const out = res ?? { ...inputObj }
-  const mk = cs.planMissingKeys_
-  for (let j = 0; j < mk.length; j++) {
-    out[mk[j]!] = undefined
+  for (let i = 0; missing !== 0; i++, missing >>>= 1) {
+    if ((missing & 1) !== 0) out[pKeys[i]!] = undefined
   }
   return out
 }
@@ -728,74 +811,101 @@ function parseObject(
   const isStrict = this._is_strict_obj_ || ctx.strictObj_
 
   if (cs.useForIn_) {
+    if (!cs.planAdapted_) {
+      return parseObjectClassic(this, cs, inputObj, ctx, isStrict, true)
+    }
+
     if (cs.isPureObject_) {
-      if (!isStrict || cs.hasOnlyPureFast_) {
-        const proto = Object.getPrototypeOf(inputObj)
-        if (proto === Object.prototype || proto === null) {
+      if (isStrict ? cs.hasOnlyPureFast_ : !cs.isSmall_) {
+        if (Object.getPrototypeOf(inputObj) === Object.prototype) {
           const pKeys = cs.planKeys_
           const pMasks = cs.planMasks_
           const pEntries = cs.planEntries_
           const pLen = pKeys.length
           let idx = 0
+          // bitmask of the plan keys that are absent from the input
+          let missing = 0
           for (const k in inputObj) {
-            if (idx < pLen && k === pKeys[idx]) {
-              const v = inputObj[k]
-              const m = pMasks[idx]!
-              if (
-                v === undefined ? (m & FAST_UNDEFINED) !== 0
-                : v === null ? (m & FAST_NULL) !== 0
-                : (m & FAST_STRING) !== 0 && typeof v === 'string' ? true
-                : (
-                  (m & FAST_NUMBER) !== 0 &&
-                  typeof v === 'number' &&
-                  !Number.isNaN(v)
-                ) ?
-                  true
-                : (m & FAST_BOOLEAN) !== 0 && typeof v === 'boolean' ? true
-                : (m & 224) !== 0 &&
-                  passesFastMaskSlow(
-                    m,
-                    pEntries[idx]!.literals_,
-                    pEntries[idx]!.literalSet_,
-                    v,
-                  )
+            if (idx >= pLen || k !== pKeys[idx]) {
+              // absent optional keys are skipped, anything else is not in the plan
+              while (
+                idx < pLen &&
+                pKeys[idx] !== k &&
+                (pMasks[idx]! & FAST_UNDEFINED) !== 0
               ) {
+                missing |= 1 << idx
                 idx++
-                continue
+              }
+              if (idx >= pLen || pKeys[idx] !== k) {
+                idx = -1
+                break
               }
             }
+
+            const v = inputObj[k]
+            const m = pMasks[idx]!
+            if (
+              v === undefined ? (m & FAST_UNDEFINED) !== 0
+              : v === null ? (m & FAST_NULL) !== 0
+              : (m & FAST_STRING) !== 0 && typeof v === 'string' ? true
+              : (
+                (m & FAST_NUMBER) !== 0 &&
+                typeof v === 'number' &&
+                !Number.isNaN(v)
+              ) ?
+                true
+              : (m & FAST_BOOLEAN) !== 0 && typeof v === 'boolean' ? true
+              : (m & 224) !== 0 &&
+                passesFastMaskSlow(
+                  m,
+                  pEntries[idx]!.literals_,
+                  pEntries[idx]!.literalSet_,
+                  v,
+                )
+            ) {
+              idx++
+              continue
+            }
+
             idx = -1
             break
           }
 
+          // the remaining plan keys are absent from the input
+          while (idx !== -1 && idx < pLen) {
+            if ((pMasks[idx]! & FAST_UNDEFINED) === 0) {
+              idx = -1
+            } else {
+              missing |= 1 << idx
+              idx++
+            }
+          }
+
           if (idx === pLen) {
+            if (cs.forInMisses_ > 0) cs.forInMisses_--
             const res = { ...inputObj }
-            const mk = cs.planMissingKeys_
-            for (let j = 0; j < mk.length; j++) {
-              res[mk[j]!] = undefined
+            for (let i = 0; missing !== 0; i++, missing >>>= 1) {
+              if ((missing & 1) !== 0) res[pKeys[i]!] = undefined
             }
             return res
           }
-
-          return parseObjectClassic(this, cs, inputObj, ctx, isStrict, true)
         }
+
+        forInMiss(cs)
       }
-    } else if (!isStrict) {
+    } else if (!isStrict && !cs.isSmall_) {
       if (cs.mixedCalls_ >= 1024) {
         if (
           cs.planIsSchemaOrder_ ||
           (cs.nonPureCount_ === 1 && !ctx.objErrShortCircuit_)
         ) {
-          const proto = Object.getPrototypeOf(inputObj)
-          if (proto === Object.prototype || proto === null) {
+          if (Object.getPrototypeOf(inputObj) === Object.prototype) {
             return parseObjectMixed(this, cs, inputObj, ctx)
           }
+          forInMiss(cs)
         }
       } else {
         cs.mixedCalls_++
-        if (cs.mixedCalls_ === 1024) {
-          return parseObjectClassic(this, cs, inputObj, ctx, false, true)
-        }
       }
     }
   }

@@ -16,6 +16,7 @@ import {
   rc_parser,
   rc_string,
   rc_tuple,
+  rc_unknown,
 } from '../src/runcheck'
 import { errorResult, expectParse, successResult } from './testUtils'
 
@@ -44,6 +45,30 @@ describe('rc_array', () => {
     expect(
       expectParse({ input: ['ok', 0], type: rc_array(rc_string) }),
     ).toEqual(errorResult("$[1]: Type 'number' is not assignable to 'string'"))
+  })
+
+  test('arrays of booleans, nullable booleans and unknown values', () => {
+    expect(rc_parse([true, false], rc_array(rc_boolean))).toEqual(
+      successResult([true, false]),
+    )
+    expect(rc_parse([true, false, 0], rc_array(rc_boolean))).toEqual(
+      errorResult("$[2]: Type 'number' is not assignable to 'boolean'"),
+    )
+
+    expect(rc_parse([true, null], rc_array(rc_boolean.orNull()))).toEqual(
+      successResult([true, null]),
+    )
+    expect(rc_parse([true, undefined], rc_array(rc_boolean.orNull()))).toEqual(
+      errorResult(
+        "$[1]: Type 'undefined' is not assignable to 'null | boolean'",
+      ),
+    )
+
+    const unknownItems = [1, 'a', null, undefined, { a: 1 }]
+    const result = rc_parse(unknownItems, rc_array(rc_unknown))
+
+    expect(result).toEqual(successResult(unknownItems))
+    expect(result.ok && result.value).not.toBe(unknownItems)
   })
 })
 
