@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import {
   RcParser,
+  RcType,
   rc_parser,
   rc_record,
   rc_string,
@@ -249,6 +250,100 @@ describe('rc_record', () => {
         "$.test.channels|union 1|: Type 'object' is not assignable to 'undefined'",
         "$.test.channels|union 2|: Type 'object' is not assignable to 'string(*)'",
       ),
+    )
+  })
+
+  test('pure-fast and any records return shallow copies and ignore prototype keys', () => {
+    const anyInput = Object.freeze({ a: 1, b: 'two' })
+    const anyRes = rc_parse(anyInput, rc_record(rc_any))
+    expect(anyRes).toEqual(successResult({ a: 1, b: 'two' }))
+    if (anyRes.ok) {
+      expect(anyRes.value).not.toBe(anyInput)
+    }
+
+    const protoObj = Object.assign(Object.create({ inherited: 'skip' }), {
+      own: 'keep',
+    })
+    expect(rc_parse(protoObj, rc_record(rc_string))).toEqual(
+      successResult({ own: 'keep' }),
+    )
+  })
+
+  test('integer-like keys', () => {
+    const input = { b: 'b', 10: 'ten', a: 'a', 2: 'two' }
+
+    function expectValidInput<T>(schema: RcType<Record<string, T>>) {
+      const result = rc_parse(input, schema)
+
+      expect(result).toEqual(successResult(input))
+      expect(result.ok && result.value).not.toBe(input)
+      expect(result.ok && Object.keys(result.value)).toEqual([
+        '2',
+        '10',
+        'b',
+        'a',
+      ])
+    }
+
+    expectValidInput(rc_record(rc_string))
+    expectValidInput(rc_record(rc_unknown))
+    expectValidInput(rc_record(rc_string.optional()))
+    expectValidInput(rc_record(rc_union(rc_string, rc_boolean)))
+
+    expect(
+      rc_parse({ ...input, 3: 3, c: false }, rc_record(rc_string)),
+    ).toEqual(
+      errorResult(
+        "$.3: Type 'number' is not assignable to 'string'",
+        "$.c: Type 'boolean' is not assignable to 'string'",
+      ),
+    )
+
+    expect(
+      rc_parse(
+        { ...input, 3: 3 },
+        rc_record(rc_string, { checkKey: (key) => key !== '10' }),
+      ),
+    ).toEqual(
+      errorResult(
+        "$.3: Type 'number' is not assignable to 'string'",
+        "$.10: Key '10' is not allowed",
+      ),
+    )
+
+    expect(rc_parse({ ...input, 3: 3 }, rc_loose_record(rc_string))).toEqual(
+      successResult(input, [
+        "$.3: Type 'number' is not assignable to 'string'",
+      ]),
+    )
+  })
+
+  test('objects that had keys deleted or have many keys', () => {
+    const withDeletedKeys: Record<string, unknown> = { a: 'a', b: 1, c: 'c' }
+    delete withDeletedKeys.b
+
+    expect(rc_parse(withDeletedKeys, rc_record(rc_string))).toEqual(
+      successResult({ a: 'a', c: 'c' }),
+    )
+    expect(rc_parse(withDeletedKeys, rc_record(rc_unknown))).toEqual(
+      successResult({ a: 'a', c: 'c' }),
+    )
+
+    const manyKeys: Record<string, unknown> = {}
+    for (let i = 0; i < 200; i++) {
+      manyKeys[i % 2 === 0 ? `key${i}` : String(i * 7)] = `value ${i}`
+    }
+
+    expect(rc_parse(manyKeys, rc_record(rc_string))).toEqual(
+      successResult(manyKeys),
+    )
+    expect(rc_parse(manyKeys, rc_record(rc_unknown))).toEqual(
+      successResult(manyKeys),
+    )
+    expect(
+      rc_parse({ ...manyKeys, key198: 198 }, rc_record(rc_string)),
+    ).toEqual(
+      errorResult("$.key198: Type 'number' is not assignable to 'string'"),
     )
   })
 })

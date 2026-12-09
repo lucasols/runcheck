@@ -5,16 +5,17 @@ import {
   rc_object,
 } from './rc_object'
 import {
+  PARSE_FAIL,
   PathLabel,
   Prettify,
   RcBase,
   RcType,
-  defaultProps,
+  createSchema,
   getWarningOrErrorWithPath,
+  isNullishAllowed,
   isObject,
   isRcType,
   normalizedTypeOf,
-  parse,
   parseFailure,
   pathLabel,
   setPath,
@@ -55,73 +56,74 @@ export function rc_discriminated_union<
     }[keyof T]
   >
 > {
-  const preComputedTypesShape = {} as Record<string, RcType<any>>
-  const discriminatorPaths: Record<string, PathLabel> = {}
-  const discriminatorKeyPath = pathLabel(`.${discriminatorKey}`)
+  const preComputedTypesShape: Record<string, RcType<any>> = Object.create(null)
+  const discriminatorPaths: Record<string, PathLabel> = Object.create(null)
+  let discriminatorKeyPath: PathLabel | undefined
 
-  for (const [key, type] of Object.entries(types)) {
+  for (const key in types) {
+    const type = types[key]
     preComputedTypesShape[key] = isRcType(type) ? type : rc_object(type as any)
-    discriminatorPaths[key] = pathLabel(`|${discriminatorKey}: ${key}|`)
   }
 
-  return {
-    ...defaultProps,
-    _kind_: 'discriminated_union',
-    _is_object_: true,
-    _shape_: {
-      kind: 'discriminated_union',
-      key: discriminatorKey,
-      types: preComputedTypesShape,
-    },
-    _parse_(input, ctx) {
-      if (!isObject(input)) {
-        return parse<any>(this, input, ctx, () => {
-          ctx.objErrKeyIndex_ = -1
-          return false
-        })
-      }
+  const schema = createSchema(function (this: RcType<any>, input, ctx) {
+    if (!isObject(input)) {
+      if (isNullishAllowed(this, input)) return input
+      ctx.objErrKeyIndex_ = -1
+      return parseFailure(this, input, ctx, undefined)
+    }
 
-      const discriminator = input[discriminatorKey]
+    const discriminator = input[discriminatorKey]
+    const parentLen = ctx.pathLen_
+    const type = preComputedTypesShape[discriminator]
 
-      const parentLen = ctx.pathLen_
+    if (!type) {
+      const invalidValueType = normalizedTypeOf(discriminator, true)
 
-      const type = preComputedTypesShape[discriminator]
-
-      if (!type) {
-        const invalidValueType = normalizedTypeOf(discriminator, true)
-
-        setPath(ctx, parentLen, discriminatorKeyPath)
-        const error = getWarningOrErrorWithPath(
-          ctx,
-          `Type '${invalidValueType}' is not a valid discriminator`,
-        )
-        ctx.pathLen_ = parentLen
-
-        return parseFailure(this, input, ctx, {
-          errors: [error],
-          data: undefined,
-        })
-      }
-
-      setPath(ctx, parentLen, discriminatorPaths[discriminator])
-
-      const parseResult = type._parse_(input, ctx)
-
+      setPath(
+        ctx,
+        parentLen,
+        (discriminatorKeyPath ??= pathLabel(`.${discriminatorKey}`)),
+      )
+      const error = getWarningOrErrorWithPath(
+        ctx,
+        `Type '${invalidValueType}' is not a valid discriminator`,
+      )
       ctx.pathLen_ = parentLen
 
-      if (!parseResult.ok) {
-        return parseFailure(this, input, ctx, {
-          errors: parseResult.errors,
-          data: undefined,
-        })
-      }
+      return parseFailure(this, input, ctx, [error])
+    }
 
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-      parseResult.data[discriminatorKey] = discriminator
+    let discPath = discriminatorPaths[discriminator]
+    if (!discPath) {
+      discPath = pathLabel(`|${discriminatorKey}: ${discriminator}|`)
+      discriminatorPaths[discriminator] = discPath
+    }
 
-      return parseResult
-    },
+    ctx.pathSegs_[parentLen] = discPath
+    ctx.pathLen_ = parentLen + 1
+
+    const parsed = type._parse_(input, ctx)
+
+    ctx.pathLen_ = parentLen
+
+    if (parsed === PARSE_FAIL) {
+      return parseFailure(this, input, ctx, ctx.errors_)
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+    parsed[discriminatorKey] = discriminator
+
+    return parsed
+  }, 'discriminated_union')
+
+  schema._is_object_ = true
+  schema._shape_ = {
+    kind: 'discriminated_union',
+    key: discriminatorKey,
+    types: preComputedTypesShape,
   }
+
+  return schema as unknown as RcType<any>
 }
 
 type OmitDiscriminator<K, D extends Record<string, unknown>> =
